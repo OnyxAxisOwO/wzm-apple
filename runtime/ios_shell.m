@@ -285,11 +285,11 @@ static void setup_ios_sandbox_and_env(void) {
     CGFloat nativeScale = self.window.screen.nativeScale ?: UIScreen.mainScreen.nativeScale;
     if (nativeScale < 1.0) nativeScale = 2.0;
 
-    /* Cap long edge at 1600 px by default to keep iOS VRAM/footprint well inside Jetsam budget
+    /* Cap long edge at 1280 px by default to keep iOS VRAM/footprint well inside free-tier Jetsam budget
      * (WZM_HIDPI=1 enables full native Retina resolution). */
     const char *he = getenv("WZM_HIDPI");
     int hidpi = (he && *he) ? (atoi(he) != 0) : 0;
-    CGFloat maxLong = hidpi ? 4096.0 : 1600.0;
+    CGFloat maxLong = hidpi ? 4096.0 : 1280.0;
     CGFloat longPt = sz.width > sz.height ? sz.width : sz.height;
     CGFloat scale = nativeScale;
     if (longPt * scale > maxLong) {

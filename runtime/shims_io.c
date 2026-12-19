@@ -1540,13 +1540,30 @@ void imp_mprotect(Ctx *c) {
     if (prot != G_PROT_NONE) {
         uint64_t h_lo = a & ~16383ull, h_hi = (a + len + 16383ull) & ~16383ull;
         int r = mprotect((void *)(uintptr_t)h_lo, (size_t)(h_hi - h_lo), PROT_READ | PROT_WRITE);
-        if (r < 0) errno = rt_lx_errno(errno);
+        if (r < 0) {
+            int e0 = errno;
+            /* On some iOS kernels, mprotect(RW) over a PROT_NONE reservation fails; remap RW in-place. */
+            void *m = mmap((void *)(uintptr_t)h_lo, (size_t)(h_hi - h_lo), PROT_READ | PROT_WRITE,
+                           MAP_FIXED | MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if (m != MAP_FAILED) {
+                r = 0;
+            } else {
+                fprintf(stderr, "[mm] FAIL mprotect(%#llx, %#llx, prot %d) errno=%d (mmap fallback errno=%d)\n",
+                        (unsigned long long)h_lo, (unsigned long long)(h_hi - h_lo), prot, e0, errno);
+                errno = rt_lx_errno(e0);
+            }
+        }
         RET(r);
     } else {
         /* Only revoke strictly interior 16 KB pages so sibling 4 KB sub-pages are not made inaccessible. */
         uint64_t in_lo = (a + 16383ull) & ~16383ull, in_hi = (a + len) & ~16383ull;
         int r = (in_hi > in_lo) ? mprotect((void *)(uintptr_t)in_lo, (size_t)(in_hi - in_lo), PROT_NONE) : 0;
-        if (r < 0) errno = rt_lx_errno(errno);
+        if (r < 0) {
+            int e0 = errno;
+            fprintf(stderr, "[mm] FAIL mprotect(NONE %#llx, %#llx) errno=%d\n",
+                    (unsigned long long)in_lo, (unsigned long long)(in_hi - in_lo), e0);
+            errno = rt_lx_errno(e0);
+        }
         RET(r);
     }
 #else
@@ -1703,12 +1720,13 @@ void rt_prepare_procfs(void) {
           } else fprintf(stderr, "[mem] GPU memory probe failed: keeping %ld MB\n", tot); }
 #ifdef WZM_IOS
       if (!by_hand) {
-          /* On iOS, cap reported phone RAM safely below physical RAM to avoid Jetsam OOM kills */
+          /* On iOS (especially free personal-team signing without increased-memory-limit), keep reported
+           * phone RAM conservative (<= 6000 MB) so the engine stays well inside iOS Jetsam limits. */
           uint64_t phys_b = 0; size_t psz = sizeof phys_b;
           if (sysctlbyname("hw.memsize", &phys_b, &psz, NULL, 0) == 0 && phys_b > 0) {
               long phys_mb = (long)(phys_b >> 20);
               long ios_cap = phys_mb > 2500 ? phys_mb - 2000 : 4000;
-              if (ios_cap > 8000) ios_cap = 8000;
+              if (ios_cap > 6000) ios_cap = 6000;
               if (ios_cap < 4000) ios_cap = 4000;
               if (ios_cap < tot) {
                   tot = ios_cap;
