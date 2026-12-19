@@ -30,6 +30,7 @@
 #include <windows.h>
 #else
 #include <dlfcn.h>
+#include <unistd.h>
 #endif
 
 #define A(i) (c->x[i])
@@ -57,6 +58,7 @@ typedef uint64_t (*G16)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64
 #define VK_ERROR_EXTENSION_NOT_PRESENT (-7)
 
 static void *vk_lib;
+static const char *vk_loader_used;
 static PFN_GIPA host_gipa;
 static int vk_log_calls;
 
@@ -67,6 +69,7 @@ static void *get_export(const char *name) {
     return vk_lib ? dlsym(vk_lib, name) : NULL;
 #endif
 }
+static int host_has_instance_ext(const char *n);
 int rt_vk_init(void) {
     static int tried, ok;
     if (tried) return ok;
@@ -86,15 +89,46 @@ int rt_vk_init(void) {
 #endif
 #ifdef _WIN32
     vk_lib = (void *)LoadLibraryA("vulkan-1.dll");
+#elif defined(__APPLE__)
+    if (!getenv("VK_ICD_FILENAMES")) {
+        static const char *const icds[] = {
+            "/opt/homebrew/etc/vulkan/icd.d/MoltenVK_icd.json",
+            "/usr/local/etc/vulkan/icd.d/MoltenVK_icd.json",
+            NULL
+        };
+        for (int i = 0; icds[i]; i++) {
+            if (access(icds[i], R_OK) == 0) {
+                setenv("VK_ICD_FILENAMES", icds[i], 0);
+                fprintf(stderr, "[vk] VK_ICD_FILENAMES defaulted to %s\n", icds[i]);
+                break;
+            }
+        }
+    }
+    static const char *const mac_libs[] = {
+        "/opt/homebrew/lib/libvulkan.1.dylib",
+        "libvulkan.1.dylib",
+        "/opt/homebrew/lib/libvulkan.dylib",
+        "/usr/local/lib/libvulkan.1.dylib",
+        "libMoltenVK.dylib",
+        "/opt/homebrew/lib/libMoltenVK.dylib",
+        NULL
+    };
+    for (int i = 0; mac_libs[i] && !vk_lib; i++) {
+        vk_lib = dlopen(mac_libs[i], RTLD_NOW | RTLD_LOCAL);
+        if (vk_lib) vk_loader_used = mac_libs[i];
+    }
 #else
     vk_lib = dlopen("libvulkan.so.1", RTLD_NOW | RTLD_LOCAL);
+    if (vk_lib) vk_loader_used = "libvulkan.so.1";
 #endif
     if (vk_lib) host_gipa = (PFN_GIPA)get_export("vkGetInstanceProcAddr");
     ok = host_gipa != NULL;
     vk_log_calls = getenv("WZM_VK_LOG") != NULL;
-    fprintf(stderr, "[vk] host Vulkan loader %s\n", ok ? "loaded" : "NOT FOUND (install a GPU driver with Vulkan support)");
+    fprintf(stderr, "[vk] host Vulkan loader %s%s%s\n", ok ? "loaded" : "NOT FOUND (install a GPU driver with Vulkan support)",
+            vk_loader_used ? " from " : "", vk_loader_used ? vk_loader_used : "");
     return ok;
 }
+const char *rt_vk_loader_path(void) { rt_vk_init(); return vk_loader_used; }
 
 /* Boot-time GPU memory probe (2026-12-05). /proc/meminfo is written (shims_io.c) before the game creates its Vulkan
  * device, and the game reads it once at boot to size its stream page pool. A player's PC with 1792 MB VRAM + 2773 MB
@@ -157,7 +191,13 @@ int rt_vk_probe_memory(uint64_t *devlocal_mb, uint64_t *usable_mb, char *name, s
     PFN_GP gp = (PFN_GP)get_export("vkGetPhysicalDeviceProperties"), gmp = (PFN_GP)get_export("vkGetPhysicalDeviceMemoryProperties");
     PFN_DI di = (PFN_DI)get_export("vkDestroyInstance");
     if (!ci || !epd || !gp || !gmp || !di) return 0;
-    uint8_t ici[64]; memset(ici, 0, sizeof ici); *(int32_t *)ici = 1;   /* VkInstanceCreateInfo: no app info, layers or extensions */
+    uint8_t ici[64]; memset(ici, 0, sizeof ici); *(int32_t *)ici = 1;   /* VkInstanceCreateInfo: no app info or layers */
+    static const char *const pe_ext = "VK_KHR_portability_enumeration";
+    if (host_has_instance_ext(pe_ext)) {
+        *(uint32_t *)(ici + 16) = 1u;              /* VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR */
+        *(uint32_t *)(ici + 48) = 1u;
+        *(const char *const **)(ici + 56) = &pe_ext;
+    }
     void *inst = NULL; if (ci(ici, NULL, &inst) != 0 || !inst) return 0;
     uint32_t n = 0; void *pd[16]; int ok = 0;
     if (epd(inst, &n, NULL) == 0 && n) { if (n > 16) n = 16; if (epd(inst, &n, pd) >= 0 && n) ok = 1; }
@@ -650,14 +690,19 @@ static int host_has_layer(const char *n) {
 #ifdef _WIN32
 #define HOST_SURFACE_EXT "VK_KHR_win32_surface"
 #else
-/* Linux: the window system's surface extension, as SDL names it for the game window (VK_KHR_xlib_surface,
- * VK_KHR_wayland_surface, ...); the game asks for VK_KHR_android_surface and gets this one */
+/* Linux/macOS: the window system's surface extension, as SDL names it for the game window (VK_KHR_xlib_surface,
+ * VK_KHR_wayland_surface, VK_EXT_metal_surface, ...); the game asks for VK_KHR_android_surface and gets this one */
 static const char *lx_surface_ext(void) {
     static const char *ext;
     if (!ext) { extern int rt_window_vk_instance_exts(const char **, int); const char *n[8]; int k = rt_window_vk_instance_exts(n, 8);
-                for (int i = 0; i < k; i++) if (strcmp(n[i], "VK_KHR_surface")) { ext = n[i]; break; }
+                for (int i = 0; i < k; i++) if (strcmp(n[i], "VK_KHR_surface") && strstr(n[i], "surface")) { ext = n[i]; break; }
+                if (!ext) for (int i = 0; i < k; i++) if (strcmp(n[i], "VK_KHR_surface")) { ext = n[i]; break; }
                 fprintf(stderr, "[vk] window surface extension: %s\n", ext ? ext : "(none: no window)"); }
+#ifdef __APPLE__
+    return ext ? ext : "VK_EXT_metal_surface";
+#else
     return ext ? ext : "VK_KHR_xlib_surface";
+#endif
 }
 #define HOST_SURFACE_EXT lx_surface_ext()
 #endif
@@ -672,19 +717,45 @@ static void h_enum_inst_ext(Ctx *c) {   /* report the host's window surface exte
     }
     RET(r);
 }
+static void add_ext_uniq(const char **arr, uint32_t *cnt, uint32_t cap, const char *name) {
+    if (!name || *cnt >= cap) return;
+    for (uint32_t i = 0; i < *cnt; i++) if (!strcmp(arr[i], name)) return;
+    arr[(*cnt)++] = name;
+}
 /* VkInstanceCreateInfo: sType 0, pNext 8, flags 16, pApplicationInfo 24, enabledLayerCount 32,
  * ppEnabledLayerNames 40, enabledExtensionCount 48, ppEnabledExtensionNames 56 (64 bytes) */
 static void h_create_instance(Ctx *c) {
     uint8_t ci[64]; memcpy(ci, P(0), 64);
     uint32_t nl = *(uint32_t *)(ci + 32), ne = *(uint32_t *)(ci + 48);
     const char **ln = *(const char ***)(ci + 40), **en = *(const char ***)(ci + 56);
-    const char **nl2 = calloc(nl + 1, sizeof *nl2), **ne2 = calloc(ne + 1, sizeof *ne2);
+    uint32_t ecap = ne + 12;
+    const char **nl2 = calloc(nl + 1, sizeof *nl2), **ne2 = calloc(ecap, sizeof *ne2);
     uint32_t kl = 0, ke = 0;
     for (uint32_t i = 0; i < nl; i++) { if (host_has_layer(ln[i])) nl2[kl++] = ln[i]; else fprintf(stderr, "[vk] instance layer %s not available: skipped\n", ln[i]); }
     for (uint32_t i = 0; i < ne; i++) {
         const char *n = en[i];
-        if (!strcmp(n, "VK_KHR_android_surface")) n = HOST_SURFACE_EXT;
-        if (host_has_instance_ext(n)) ne2[ke++] = n; else fprintf(stderr, "[vk] instance extension %s not available: skipped\n", en[i]);
+        if (!strcmp(n, "VK_KHR_android_surface")) {
+#ifndef _WIN32
+            extern int rt_window_vk_instance_exts(const char **, int);
+            const char *wexts[8]; int wn = rt_window_vk_instance_exts(wexts, 8);
+            if (wn > 0) {
+                for (int w = 0; w < wn; w++) {
+                    if (host_has_instance_ext(wexts[w])) add_ext_uniq(ne2, &ke, ecap, wexts[w]);
+                    else fprintf(stderr, "[vk] window instance extension %s not available: skipped\n", wexts[w]);
+                }
+                continue;
+            }
+#endif
+            n = HOST_SURFACE_EXT;
+        }
+        if (host_has_instance_ext(n)) add_ext_uniq(ne2, &ke, ecap, n);
+        else fprintf(stderr, "[vk] instance extension %s not available: skipped\n", en[i]);
+    }
+    if (host_has_instance_ext("VK_KHR_portability_enumeration")) {
+        add_ext_uniq(ne2, &ke, ecap, "VK_KHR_portability_enumeration");
+        *(uint32_t *)(ci + 16) |= 1u;   /* VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR */
+        if (host_has_instance_ext("VK_KHR_get_physical_device_properties2"))
+            add_ext_uniq(ne2, &ke, ecap, "VK_KHR_get_physical_device_properties2");
     }
     *(uint32_t *)(ci + 32) = kl; *(const char ***)(ci + 40) = nl2;
     *(uint32_t *)(ci + 48) = ke; *(const char ***)(ci + 56) = ne2;
@@ -767,11 +838,14 @@ static void h_create_device(Ctx *c) {
     /* extensions */
     uint32_t cnt = 0; enumx(phys, NULL, &cnt, NULL);
     char *have = calloc(cnt ? cnt : 1, EXT_PROPS_SIZE); enumx(phys, NULL, &cnt, have);
-    uint32_t ne = *(uint32_t *)(ci + 48), ke = 0; const char **en = *(const char ***)(ci + 56), **ne2 = calloc(ne + 1, sizeof *ne2);
+    uint32_t ne = *(uint32_t *)(ci + 48), ke = 0, ecap = ne + 4; const char **en = *(const char ***)(ci + 56), **ne2 = calloc(ecap, sizeof *ne2);
     for (uint32_t i = 0; i < ne; i++) {
         int ok = 0; for (uint32_t j = 0; j < cnt; j++) if (!strcmp(have + j * EXT_PROPS_SIZE, en[i])) ok = 1;
-        if (ok) ne2[ke++] = en[i]; else fprintf(stderr, "[vk] device extension %s not supported by this GPU: skipped\n", en[i]);
+        if (ok) add_ext_uniq(ne2, &ke, ecap, en[i]); else fprintf(stderr, "[vk] device extension %s not supported by this GPU: skipped\n", en[i]);
     }
+    { int has_ps = 0; for (uint32_t j = 0; j < cnt; j++) if (!strcmp(have + j * EXT_PROPS_SIZE, "VK_KHR_portability_subset")) has_ps = 1;
+      if (has_ps) { uint32_t prev_ke = ke; add_ext_uniq(ne2, &ke, ecap, "VK_KHR_portability_subset");
+          if (ke > prev_ke) fprintf(stderr, "[vk] device extension VK_KHR_portability_subset auto-enabled\n"); } }
     { int dbc = 0; for (uint32_t j = 0; j < cnt; j++) if (!strcmp(have + j * EXT_PROPS_SIZE, "VK_EXT_depth_bias_control")) dbc = 1;
       fprintf(stderr, "[vk] GPU %s VK_EXT_depth_bias_control\n", dbc ? "has" : "does not have"); }
     free(have);
@@ -1964,6 +2038,8 @@ static void decode_all(void) {   /* astc_mu held by the caller; tasks[] filled *
         int cores = 4;
 #ifdef _WIN32
         SYSTEM_INFO si; GetSystemInfo(&si); cores = (int)si.dwNumberOfProcessors;
+#else
+        long nc = sysconf(_SC_NPROCESSORS_ONLN); if (nc > 0) cores = (int)nc;
 #endif
         pool_n = cores - 1; if (pool_n > 8) pool_n = 8; if (pool_n < 0) pool_n = 0;
         for (int i = 0; i < pool_n; i++) { pthread_t t; if (pthread_create(&t, NULL, pool_worker, NULL)) { pool_n = i; break; } pthread_detach(t); }

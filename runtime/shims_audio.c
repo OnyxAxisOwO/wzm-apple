@@ -362,7 +362,12 @@ void imp_AAudioStreamBuilder_openStream(Ctx *c) {
     if (s->ch > 8) s->ch = 8;
     s->frame_bytes = s->ch * (s->fmt == FMT_FLOAT ? 4 : 2);
     { int v = atoi(rt_setting("audio", "volume", "100")); if (v < 0) v = 0; if (v > 100) v = 100; s->volume = v / 100.0f; }
-    pthread_attr_t at; pthread_attr_init(&at); pthread_attr_setstacksize(&at, 1 << 20);
+    pthread_attr_t at; pthread_attr_init(&at);
+#ifdef __APPLE__
+    pthread_attr_setstacksize(&at, 8 << 20);
+#else
+    pthread_attr_setstacksize(&at, 1 << 20);
+#endif
     int e = pthread_create(&s->thread, &at, stream_thread, s); pthread_attr_destroy(&at);
     if (e) { s->magic = 0; free(s); RET(AAUDIO_ERROR_UNAVAILABLE); return; }
     for (int i = 0; i < 5000 && !__atomic_load_n(&s->ready, __ATOMIC_SEQ_CST); i++) usleep(1000);

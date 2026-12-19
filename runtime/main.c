@@ -1380,10 +1380,24 @@ static void rt_log_device(void) {
       } }
     fflush(stderr);
 }
+#elif defined(__APPLE__)
+#include <sys/sysctl.h>
+#include <signal.h>
+static void rt_log_device(void) {
+    char brand[128] = "?", osver[64] = "?", model[64] = "?";
+    size_t sz = sizeof brand; sysctlbyname("machdep.cpu.brand_string", brand, &sz, NULL, 0);
+    sz = sizeof osver; sysctlbyname("kern.osproductversion", osver, &sz, NULL, 0);
+    sz = sizeof model; sysctlbyname("hw.model", model, &sz, NULL, 0);
+    int ncpu = 0; sz = sizeof ncpu; sysctlbyname("hw.logicalcpu", &ncpu, &sz, NULL, 0);
+    uint64_t mem = 0; sz = sizeof mem; sysctlbyname("hw.memsize", &mem, &sz, NULL, 0);
+    fprintf(stderr, "[device] macOS %s (arm64), machine %s, CPU %s (%d cores), RAM %llu MB\n",
+            osver, model, brand, ncpu, (unsigned long long)(mem >> 20));
+    fflush(stderr);
+}
 #else
 static void rt_log_device(void) {}
 #endif
-#ifndef _WIN32
+#if !defined(_WIN32) && !defined(__APPLE__)
 #include <sys/resource.h>
 /* Linux: recompiled frames are larger than ARM ones, so the host threads need big stacks (the Windows build links with
  * --stack 256 MB). The main thread's stack and glibc's default thread stack both follow RLIMIT_STACK, which is fixed
@@ -1421,19 +1435,26 @@ static void env_defaults(void) {
     }
     if (set[0]) fprintf(stderr, "[boot] started without the launcher, its options are used:%s\n", set);
 }
+#ifdef __APPLE__
+static int wzm_main(int argc, char **argv) {
+#else
 int main(int argc, char **argv) {
     /* (2026-12-10) CLASSIC MAPS: the launcher builds a converted map from its recipe with "wzm.exe --oldmap <plan> <status>" (oldmap_tool.c) */
     if (argc >= 2 && !strcmp(argv[1], "--oldmap")) { extern int rt_oldmap_tool(int, char **); return rt_oldmap_tool(argc, argv); }
-#ifndef _WIN32
+#endif
+#if !defined(_WIN32) && !defined(__APPLE__)
     lx_big_stack(argv);
 #endif
     env_defaults();
     { extern void rt_pgo_start(void); rt_pgo_start(); }
     { extern void rt_prefetch_start(void); rt_prefetch_start(); }   /* warm the content files the boot opens (shims_io.c) */
+#if defined(__x86_64__) || defined(_M_X64)
     /* the translated game code is built for x86-64-v3 (build.py GEN_ARCH): stop with a clear message on older CPUs
      * instead of an illegal-instruction crash. This file itself is built for the baseline. */
     __builtin_cpu_init();
+#endif
     rt_log_device();   /* [device] lines: CPU, GPU, RAM, OS, screens, disk (before the CPU check, so an old CPU is in the log too) */
+#if defined(__x86_64__) || defined(_M_X64)
     if (!(__builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma") && __builtin_cpu_supports("bmi2"))) {
         const char *msg = "This build needs a CPU with AVX2, FMA and BMI2 (Intel Haswell / AMD Excavator or newer).";
         fprintf(stderr, "[boot] %s\n", msg);
@@ -1442,6 +1463,7 @@ int main(int argc, char **argv) {
 #endif
         return 1;
     }
+#endif
 #ifdef _WIN32
     DeleteFileA("wzm_quit.flag");
     CloseHandle(CreateThread(NULL, 0, quit_watch, NULL, 0, NULL));
@@ -1503,3 +1525,33 @@ int main(int argc, char **argv) {
     { extern void rt_pcache_save(void); rt_pcache_save(); extern void rt_log_flush(void); rt_log_flush(); }
     return 0;
 }
+#ifdef __APPLE__
+/* On macOS, AppKit/Cocoa requires SDL2 window creation, event pumping, and Vulkan Metal surface
+ * creation to run on OS thread 0 (the main thread). Run wzm_main() on a 64 MB worker thread and
+ * keep OS thread 0 inside rt_mac_window_main_loop() (runtime/shims_window_sdl.inc). */
+typedef struct { int argc; char **argv; } MacMainArgs;
+static void *mac_worker_thread(void *arg) {
+    MacMainArgs *a = (MacMainArgs *)arg;
+    int rc = wzm_main(a->argc, a->argv);
+    extern void rt_mac_main_exit(int rc);
+    rt_mac_main_exit(rc);
+    return NULL;
+}
+int main(int argc, char **argv) {
+    if (argc >= 2 && !strcmp(argv[1], "--oldmap")) { extern int rt_oldmap_tool(int, char **); return rt_oldmap_tool(argc, argv); }
+    signal(SIGPIPE, SIG_IGN);
+    MacMainArgs a = { argc, argv };
+    pthread_t th; pthread_attr_t at;
+    pthread_attr_init(&at);
+    pthread_attr_setstacksize(&at, 64ull << 20);
+    if (pthread_create(&th, &at, mac_worker_thread, &a) != 0) {
+        pthread_attr_destroy(&at);
+        fprintf(stderr, "[boot] cannot start macOS worker thread\n");
+        return 1;
+    }
+    pthread_attr_destroy(&at);
+    pthread_detach(th);
+    extern int rt_mac_window_main_loop(void);
+    return rt_mac_window_main_loop();
+}
+#endif

@@ -9,14 +9,29 @@ static SDL_Window *lx_win;
 static Uint32 lx_ev_kbm = (Uint32)-1, lx_ev_warp = (Uint32)-1;
 static volatile unsigned char lx_keys[256];          /* virtual keys held (both the generic and the left / right code) */
 static volatile int lx_last_wx = -100000, lx_last_wy = -100000;
+static volatile int lx_mouse_in, lx_mouse_x, lx_mouse_y;
+static const char *lx_vk_exts[8]; static int lx_vk_nexts;
 static short GetAsyncKeyState(int vk) { return (vk > 0 && vk < 256 && lx_keys[vk]) ? (short)0x8000 : 0; }
 static void lx_post_kbm_update(void) {
     if (!lx_win || lx_ev_kbm == (Uint32)-1) return;
     SDL_Event e; SDL_zero(e); e.type = lx_ev_kbm; SDL_PushEvent(&e);
 }
+static void lx_scale_mouse(float *x, float *y) {
+    if (!lx_win) return;
+    int ww = 0, wh = 0; SDL_GetWindowSize(lx_win, &ww, &wh);
+    if (ww > 0 && wh > 0 && (ww != cl_w || wh != cl_h) && cl_w > 0 && cl_h > 0) {
+        *x = *x * (float)cl_w / (float)ww;
+        *y = *y * (float)cl_h / (float)wh;
+    }
+}
 static int lx_mouse_follow(float *cx, float *cy, float W, float H) {   /* main thread: did the real mouse move? */
+#ifdef __APPLE__
+    if (!lx_win || !__atomic_load_n(&lx_mouse_in, __ATOMIC_RELAXED)) return 0;
+    int x = __atomic_load_n(&lx_mouse_x, __ATOMIC_RELAXED), y = __atomic_load_n(&lx_mouse_y, __ATOMIC_RELAXED);
+#else
     if (!lx_win || SDL_GetMouseFocus() != lx_win) return 0;
     int x, y; SDL_GetMouseState(&x, &y);
+#endif
     if (abs(x - lx_last_wx) <= 2 && abs(y - lx_last_wy) <= 2) return 0;
     lx_last_wx = x; lx_last_wy = y;
     if (x >= 0 && y >= 0 && x < W && y < H) { *cx = (float)x; *cy = (float)y; }
@@ -241,7 +256,10 @@ static void lx_event(const SDL_Event *e) {
         switch (e->window.event) {
         case SDL_WINDOWEVENT_CLOSE: lx_close(); break;
         case SDL_WINDOWEVENT_SIZE_CHANGED: lx_client_size(); break;
+        case SDL_WINDOWEVENT_ENTER: __atomic_store_n(&lx_mouse_in, 1, __ATOMIC_RELAXED); break;
+        case SDL_WINDOWEVENT_LEAVE: __atomic_store_n(&lx_mouse_in, 0, __ATOMIC_RELAXED); break;
         case SDL_WINDOWEVENT_FOCUS_LOST: case SDL_WINDOWEVENT_MINIMIZED:
+            __atomic_store_n(&lx_mouse_in, 0, __ATOMIC_RELAXED);
             memset((void *)lx_keys, 0, sizeof lx_keys); lx_touch_cancel(0, 0);
             /* fall through */
         case SDL_WINDOWEVENT_FOCUS_GAINED: case SDL_WINDOWEVENT_RESTORED: case SDL_WINDOWEVENT_SHOWN:
@@ -252,7 +270,8 @@ static void lx_event(const SDL_Event *e) {
         int down = e->type == SDL_MOUSEBUTTONDOWN, b = e->button.button, cc = lx_mouse_code(b);
         static const int vkb[6] = { 0, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON, VK_XBUTTON1, VK_XBUTTON2 };
         if (b >= 1 && b <= 5) lx_keys[vkb[b]] = (unsigned char)down;
-        float mx = clampf_((float)e->button.x, cl_W() - 1), my = clampf_((float)e->button.y, cl_H() - 1);
+        float rmx = (float)e->button.x, rmy = (float)e->button.y; lx_scale_mouse(&rmx, &rmy);
+        float mx = clampf_(rmx, cl_W() - 1), my = clampf_(rmy, cl_H() - 1);
         if (kbm_cap) {   /* captured: buttons are mouse buttons of the virtual controller */
             if (down && cc && kbm_try_capture(cc)) break;
             static const int bit[6] = { 0, 1, 4, 2, 8, 16 };
@@ -277,7 +296,11 @@ static void lx_event(const SDL_Event *e) {
         break; }
     case SDL_MOUSEMOTION:
         if (kbm_cap) { if (e->motion.xrel || e->motion.yrel) md_add((float)e->motion.xrel, (float)e->motion.yrel); break; }
-        { float mx = clampf_((float)e->motion.x, cl_W() - 1), my = clampf_((float)e->motion.y, cl_H() - 1);
+        { float rmx = (float)e->motion.x, rmy = (float)e->motion.y; lx_scale_mouse(&rmx, &rmy);
+          __atomic_store_n(&lx_mouse_in, 1, __ATOMIC_RELAXED);
+          __atomic_store_n(&lx_mouse_x, (int)rmx, __ATOMIC_RELAXED);
+          __atomic_store_n(&lx_mouse_y, (int)rmy, __ATOMIC_RELAXED);
+          float mx = clampf_(rmx, cl_W() - 1), my = clampf_(rmy, cl_H() - 1);
           if (btn_down[0] && (e->motion.state & SDL_BUTTON_LMASK)) tq_touch(2, 0, mx, my, 0);
           if (btn_down[1] && (e->motion.state & SDL_BUTTON_RMASK)) tq_touch(2, 1, mx, my, 0); }
         break;
@@ -290,7 +313,8 @@ static void lx_event(const SDL_Event *e) {
         if (wheel_nav_on && pad_nav_on) { int nn = n > 3 ? 3 : n < -3 ? -3 : n;
             for (; nn > 0; nn--) pad_nav_push('w'); for (; nn < 0; nn++) pad_nav_push('W'); break; }
         int px0, py0; SDL_GetMouseState(&px0, &py0);   /* one notch = a short swipe at the cursor */
-        float x = clampf_((float)px0, cl_W() - 1), y0 = clampf_((float)py0, cl_H() - 1);
+        float rx0 = (float)px0, ry0 = (float)py0; lx_scale_mouse(&rx0, &ry0);
+        float x = clampf_(rx0, cl_W() - 1), y0 = clampf_(ry0, cl_H() - 1);
         static int px = -1; if (px < 0) { const char *ev = getenv("WZM_WHEEL_PX"); px = ev && atoi(ev) > 0 ? atoi(ev) : 90; }
         float d = (float)(n * px), y1 = clampf_(y0 + d, cl_H() - 1);
         int64_t t = now_ms_();
@@ -330,6 +354,158 @@ static void lx_event(const SDL_Event *e) {
     case SDL_CONTROLLERDEVICEREMOVED: lx_pad_removed(e->cdevice.which); break;
     }
 }
+#ifdef __APPLE__
+/* macOS Cocoa/AppKit main-thread owner (OS thread 0 runs rt_mac_window_main_loop). */
+enum { MAC_REQ_NONE = 0, MAC_REQ_DISP_CFG, MAC_REQ_OPEN_WIN, MAC_REQ_SURFACE, MAC_REQ_EXIT };
+static pthread_mutex_t mac_call_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t mac_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t mac_cv = PTHREAD_COND_INITIALIZER;
+static int mac_req_type, mac_req_done, mac_sdl_inited, mac_win_loop, mac_exit_code;
+static int mac_disp_w, mac_disp_h;
+static void *mac_surf_inst; static uint64_t mac_surf_out; static int mac_surf_ok;
+static Uint32 lx_ev_mac_req = (Uint32)-1;
+
+static int mac_ensure_sdl(void) {
+    if (mac_sdl_inited) return 1;
+    int pos = !strcmp(rt_setting("input", "switch_layout", "label"), "position");
+    SDL_SetHint(SDL_HINT_GAMECONTROLLER_USE_BUTTON_LABELS, pos ? "0" : "1");
+    SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
+    SDL_SetHint(SDL_HINT_MOUSE_FOCUS_CLICKTHROUGH, "1");
+    SDL_SetHint(SDL_HINT_VIDEO_MINIMIZE_ON_FOCUS_LOSS, "0");
+    SDL_SetHint(SDL_HINT_MOUSE_RELATIVE_MODE_WARP, "0");
+    if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMECONTROLLER | SDL_INIT_EVENTS) != 0) {
+        fprintf(stderr, "[window] SDL_Init failed: %s\n", SDL_GetError());
+        return 0;
+    }
+    Uint32 ev = SDL_RegisterEvents(3);
+    if (ev != (Uint32)-1) { lx_ev_kbm = ev; lx_ev_warp = ev + 1; lx_ev_mac_req = ev + 2; }
+    mac_sdl_inited = 1;
+    return 1;
+}
+static void mac_do_open_window(void) {
+    if (!mac_ensure_sdl()) return;
+    extern const char *rt_vk_loader_path(void);
+    const char *vk_path = rt_vk_loader_path();
+    if (SDL_Vulkan_LoadLibrary(vk_path) != 0) {
+        fprintf(stderr, "[window] SDL_Vulkan_LoadLibrary(%s) failed: %s (trying default)\n",
+                vk_path ? vk_path : "(null)", SDL_GetError());
+        SDL_Vulkan_LoadLibrary(NULL);
+    }
+    Uint32 fl = SDL_WINDOW_VULKAN | SDL_WINDOW_SHOWN | (win_borderless ? SDL_WINDOW_FULLSCREEN_DESKTOP : 0);
+    SDL_Window *w = SDL_CreateWindow("Warzone Mobile (recompiled)", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, win_w, win_h, fl);
+    if (!w) { fprintf(stderr, "[window] SDL_CreateWindow failed: %s\n", SDL_GetError()); return; }
+    { int dw = 0, dh = 0; SDL_Vulkan_GetDrawableSize(w, &dw, &dh);
+      if (dw > 0 && dh > 0 && (dw != win_w || dh != win_h)) {
+          fprintf(stderr, "[window] drawable area is %dx%d (asked %dx%d): the game is told the real size\n", dw, dh, win_w, win_h);
+          win_w = dw; win_h = dh; } }
+    fprintf(stderr, "[window] SDL %d.%d.%d, video driver %s\n", SDL_MAJOR_VERSION, SDL_MINOR_VERSION, SDL_PATCHLEVEL, SDL_GetCurrentVideoDriver() ? SDL_GetCurrentVideoDriver() : "?");
+    lx_win = w; win_hwnd = w;
+    { unsigned n = 8;
+      if (SDL_Vulkan_GetInstanceExtensions(w, &n, lx_vk_exts)) lx_vk_nexts = (int)n; }
+    { int dw = 0, dh = 0; SDL_Vulkan_GetDrawableSize(w, &dw, &dh); if (dw > 0 && dh > 0) { cl_w = dw; cl_h = dh; } }
+}
+static int mac_handle_pending_req(void) {   /* called on OS thread 0; returns 1 if exit requested */
+    pthread_mutex_lock(&mac_mu);
+    int req = mac_req_type;
+    if (req == MAC_REQ_NONE) { pthread_mutex_unlock(&mac_mu); return 0; }
+    mac_req_type = MAC_REQ_NONE;
+    if (req == MAC_REQ_EXIT) {
+        mac_req_done = 1; pthread_cond_broadcast(&mac_cv); pthread_mutex_unlock(&mac_mu);
+        return 1;
+    }
+    void *inst = mac_surf_inst;
+    pthread_mutex_unlock(&mac_mu);
+    if (req == MAC_REQ_DISP_CFG) {
+        int dw = 0, dh = 0;
+        if (mac_ensure_sdl()) {
+            SDL_DisplayMode dm; if (SDL_GetDesktopDisplayMode(0, &dm) == 0 && dm.w > 0) { dw = dm.w; dh = dm.h; }
+        }
+        pthread_mutex_lock(&mac_mu); mac_disp_w = dw; mac_disp_h = dh; mac_req_done = 1; pthread_cond_broadcast(&mac_cv); pthread_mutex_unlock(&mac_mu);
+    } else if (req == MAC_REQ_OPEN_WIN) {
+        mac_do_open_window();
+        pthread_mutex_lock(&mac_mu); mac_win_loop = (lx_win != NULL); mac_req_done = 1; pthread_cond_broadcast(&mac_cv); pthread_mutex_unlock(&mac_mu);
+    } else if (req == MAC_REQ_SURFACE) {
+        VkSurfaceKHR s = 0; int ok = 0;
+        if (!lx_win) fprintf(stderr, "[vk] no window for a surface\n");
+        else if (!SDL_Vulkan_CreateSurface(lx_win, (VkInstance)inst, &s))
+            fprintf(stderr, "[vk] SDL_Vulkan_CreateSurface failed: %s\n", SDL_GetError());
+        else ok = 1;
+        pthread_mutex_lock(&mac_mu); mac_surf_out = (uint64_t)s; mac_surf_ok = ok; mac_req_done = 1; pthread_cond_broadcast(&mac_cv); pthread_mutex_unlock(&mac_mu);
+    }
+    return 0;
+}
+static void mac_submit_req(int req) {   /* caller holds mac_call_mu */
+    pthread_mutex_lock(&mac_mu);
+    mac_req_done = 0;
+    mac_req_type = req;
+    int wake_sdl = mac_win_loop && lx_ev_mac_req != (Uint32)-1;
+    pthread_cond_broadcast(&mac_cv);
+    pthread_mutex_unlock(&mac_mu);
+    if (wake_sdl) { SDL_Event e; SDL_zero(e); e.type = lx_ev_mac_req; SDL_PushEvent(&e); }
+    pthread_mutex_lock(&mac_mu);
+    while (!mac_req_done) pthread_cond_wait(&mac_cv, &mac_mu);
+    pthread_mutex_unlock(&mac_mu);
+}
+int rt_mac_window_main_loop(void) {
+    for (;;) {
+        pthread_mutex_lock(&mac_mu);
+        while (!mac_win_loop && mac_req_type == MAC_REQ_NONE) pthread_cond_wait(&mac_cv, &mac_mu);
+        int in_loop = mac_win_loop;
+        pthread_mutex_unlock(&mac_mu);
+        if (mac_handle_pending_req()) return mac_exit_code;
+        if (!in_loop) continue;
+        uint32_t last_tick = SDL_GetTicks();
+        for (;;) {
+            if (mac_handle_pending_req()) return mac_exit_code;
+            SDL_Event e;
+            if (SDL_WaitEventTimeout(&e, 4)) {
+                if (e.type == lx_ev_mac_req) { if (mac_handle_pending_req()) return mac_exit_code; }
+                else lx_event(&e);
+                while (SDL_PollEvent(&e)) {
+                    if (e.type == lx_ev_mac_req) { if (mac_handle_pending_req()) return mac_exit_code; }
+                    else lx_event(&e);
+                }
+            }
+            lx_pads_snapshot();
+            uint32_t t = SDL_GetTicks();
+            if (t - last_tick >= 250) { last_tick = t; if (kbm_want || kbm_cap) lx_kbm_update(); }
+        }
+    }
+}
+void rt_mac_main_exit(int rc) {
+    pthread_mutex_lock(&mac_call_mu);
+    mac_exit_code = rc;
+    mac_submit_req(MAC_REQ_EXIT);
+    pthread_mutex_unlock(&mac_call_mu);
+}
+static void lx_window_open(void) {
+    pthread_mutex_lock(&mac_call_mu);
+    mac_submit_req(MAC_REQ_OPEN_WIN);
+    pthread_mutex_unlock(&mac_call_mu);
+}
+static void lx_display_config(const char *mode, int *sw, int *sh) {
+    if (strcmp(mode, "borderless")) return;
+    win_borderless = 1;
+    pthread_mutex_lock(&mac_call_mu);
+    mac_submit_req(MAC_REQ_DISP_CFG);
+    if (mac_disp_w > 0 && mac_disp_h > 0) { *sw = mac_disp_w; *sh = mac_disp_h; }
+    pthread_mutex_unlock(&mac_call_mu);
+}
+int rt_window_vk_instance_exts(const char **names, int max) {
+    int n = lx_vk_nexts < max ? lx_vk_nexts : max;
+    for (int i = 0; i < n; i++) names[i] = lx_vk_exts[i];
+    return n;
+}
+int rt_window_vk_surface(void *instance, uint64_t *surface) {
+    pthread_mutex_lock(&mac_call_mu);
+    mac_surf_inst = instance; mac_surf_out = 0; mac_surf_ok = 0;
+    mac_submit_req(MAC_REQ_SURFACE);
+    int ok = mac_surf_ok;
+    if (ok) *surface = mac_surf_out;
+    pthread_mutex_unlock(&mac_call_mu);
+    return ok;
+}
+#else
 static pthread_mutex_t lx_rdy_mx = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t lx_rdy_cv = PTHREAD_COND_INITIALIZER; static int lx_rdy;
 static void lx_ready(void) { pthread_mutex_lock(&lx_rdy_mx); lx_rdy = 1; pthread_cond_broadcast(&lx_rdy_cv); pthread_mutex_unlock(&lx_rdy_mx); }
 static void *lx_window_thread(void *arg) {
@@ -393,3 +569,4 @@ int rt_window_vk_surface(void *instance, uint64_t *surface) {
     if (!SDL_Vulkan_CreateSurface(lx_win, (VkInstance)instance, &s)) { fprintf(stderr, "[vk] SDL_Vulkan_CreateSurface failed: %s\n", SDL_GetError()); return 0; }
     *surface = (uint64_t)s; return 1;
 }
+#endif
