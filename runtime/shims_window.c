@@ -52,8 +52,10 @@ static void fs_map(float *x, float *y) {
 #include <math.h>
 #include <pthread.h>
 #include <unistd.h>
+#ifndef WZM_IOS
 #include <SDL.h>
 #include <SDL_vulkan.h>
+#endif
 typedef void *HWND; typedef uintptr_t WPARAM; typedef intptr_t LPARAM; typedef unsigned int UINT;
 typedef unsigned char BYTE; typedef uint16_t WORD; typedef int16_t SHORT; typedef int32_t LONG;
 typedef struct { long left, top, right, bottom; } RECT;
@@ -1437,6 +1439,8 @@ static DWORD WINAPI window_thread(LPVOID p) {
     while (GetMessageA(&msg, NULL, 0, 0) > 0) { TranslateMessage(&msg); DispatchMessageA(&msg); }
     return 0;
 }
+#elif defined(WZM_IOS)
+#include "shims_window_ios.inc"
 #else
 #include "shims_window_sdl.inc"
 #endif
@@ -1498,6 +1502,12 @@ void rt_window_open(void) {
 #else
     InitializeCriticalSection(&tq_cs); tq_init = 1;
     lx_window_open();
-    fprintf(stderr, "[window] %dx%d window %s\n", win_w, win_h, win_hwnd ? "open (SDL2)" : "could not be created");
+    fprintf(stderr, "[window] %dx%d window %s\n", win_w, win_h, win_hwnd ?
+#ifdef WZM_IOS
+            "open (UIKit/Metal)"
+#else
+            "open (SDL2)"
+#endif
+            : "could not be created");
 #endif
 }

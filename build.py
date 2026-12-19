@@ -32,8 +32,12 @@ def main():
                     help='release build: the runtime is compiled with WZM_RELEASE (no development tools; runtime/rt_dev.h)')
     ap.add_argument('--extra', action='append', default=[], metavar='LIB.so:N',
                     help='another AArch64 library of the game, translated as module N (libzgslppm.so:1, libvmpc.so:2)')
-    ap.add_argument('--target', choices=('auto', 'windows', 'linux', 'macos'), default='auto',
+    ap.add_argument('--target', choices=('auto', 'windows', 'linux', 'macos', 'ios'), default='auto',
                     help='target OS (default: auto-detect)')
+    ap.add_argument('--ios-sdk', default=os.environ.get('WZM_IOS_SDK', ''), help='path to iPhoneOS*.sdk (for --target ios)')
+    ap.add_argument('--ios-moltenvk', default=os.environ.get('WZM_IOS_MOLTENVK', ''), help='path to static ios-arm64 libMoltenVK.a (for --target ios)')
+    ap.add_argument('--ios-min', default=os.environ.get('WZM_IOS_MIN', '16.0'), help='minimum iOS deployment version (default 16.0)')
+    ap.add_argument('--reuse-macos-gen-objs', default='', help='optional macOS arm64 obj/ dir to re-stamp pure generated rec_*.o for iOS via vtool')
     a = ap.parse_args()
     rel_flags = ['-DWZM_RELEASE'] if a.release else []
     # profile-guided optimisation (PGO). The profile (tools/wzm.profdata) comes from instrumented runs ('gen'); profraw
@@ -52,13 +56,43 @@ def main():
     if a.target == 'auto':
         win = sys_name == 'Windows'
         mac = sys_name == 'Darwin'
+        ios = False
     else:
         win = a.target == 'windows'
         mac = a.target == 'macos'
-    arm64 = platform.machine().lower() in ('arm64', 'aarch64')
+        ios = a.target == 'ios'
+    darwin = mac or ios
+    arm64 = True if ios else (platform.machine().lower() in ('arm64', 'aarch64'))
+    ios_sdk = ''
+    ios_mvk = ''
+    ios_mvk_inc = ''
+    if ios:
+        ios_sdk = a.ios_sdk
+        if not ios_sdk:
+            try:
+                p = subprocess.run(['xcrun', '--sdk', 'iphoneos', '--show-sdk-path'], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True).stdout.strip()
+                if p and os.path.isdir(p): ios_sdk = p
+            except OSError: pass
+        if not ios_sdk:
+            for cand in sorted(glob.glob(os.path.join(os.path.dirname(HERE), 'ios-deps', 'iPhoneOS*.sdk')), reverse=True):
+                if os.path.isdir(cand): ios_sdk = cand; break
+        if not ios_sdk or not os.path.isdir(ios_sdk):
+            sys.exit('cannot find iPhoneOS SDK (install Xcode or pass --ios-sdk /path/to/iPhoneOS.sdk)')
+        ios_mvk = a.ios_moltenvk
+        if not ios_mvk:
+            for cand in (
+                os.path.join(os.path.dirname(HERE), 'ios-deps', 'MoltenVK', 'MoltenVK', 'static', 'MoltenVK.xcframework', 'ios-arm64', 'libMoltenVK.a'),
+                os.path.join(os.path.dirname(HERE), 'ios-deps', 'libMoltenVK.a'),
+            ):
+                if os.path.isfile(cand): ios_mvk = cand; break
+        if not ios_mvk or not os.path.isfile(ios_mvk):
+            sys.exit('cannot find iOS static libMoltenVK.a (pass --ios-moltenvk /path/to/libMoltenVK.a)')
+        cand_inc = os.path.join(os.path.dirname(HERE), 'ios-deps', 'MoltenVK', 'MoltenVK', 'include')
+        if os.path.isdir(os.path.join(cand_inc, 'vulkan')): ios_mvk_inc = cand_inc
+        print('iOS target: arm64-apple-ios%s | SDK: %s | MoltenVK: %s' % (a.ios_min, ios_sdk, ios_mvk), flush=True)
     tc = a.toolchain
     mac_llvm_dirs = ['/opt/homebrew/opt/llvm@22/bin', '/opt/homebrew/opt/llvm/bin',
-                     '/usr/local/opt/llvm@22/bin', '/usr/local/opt/llvm/bin', '/opt/homebrew/bin'] if mac else []
+                     '/usr/local/opt/llvm@22/bin', '/usr/local/opt/llvm/bin', '/opt/homebrew/bin'] if darwin else []
     def find_tool(name):
         if tc:
             p = os.path.join(tc, 'bin', name + ('.exe' if win else ''))
@@ -180,26 +214,30 @@ def main():
         srcs += sorted(glob.glob(os.path.join(mgen, 'm%d_rec_*.c' % n))) + [mft, os.path.join(mgen, 'm%d_imports_table.c' % n)]
     run([sys.executable, os.path.join(HERE, 'tools', 'gen_lab_lua.py')])   # embedded Lua (recomp_lab/*.lua -> runtime/*_lua.h)
     rt = [os.path.join(HERE, 'runtime', f) for f in ('rt.c', 'shims_libc.c', 'shims_core.c', 'shims_pthread.c', 'shims_libm_str.c', 'shims_sys.c', 'shims_proc.c', 'shims_io.c', 'shims_android.c', 'shims_audio.c', 'shims_misc.c', 'shims_vulkan.c', 'shims_window.c', 'inflate.c', 'jni.c', 'jni_table.c', 'lab_offline.c', 'wzmnet.c', 'sl_pool.c', 'console.c', 'settings.c', 'gfx_settings.c', 'astc_decode.cpp', 'bc7_encode.c', 'oldmap_tool.c', 'fsr4.c', os.path.join('fsr', 'fsr_cpu.c'))]
+    if ios: rt.append(os.path.join(HERE, 'runtime', 'ios_shell.m'))
     # switching between development and release builds: the runtime objects are compiled again (generated code is not affected)
-    mode_file = os.path.join(a.out, 'build_mode.txt'); mode = ('release' if a.release else 'dev') + ('+pgogen' if pgo == 'gen' else '') + ('+arm64rt' if arm64 else '+v3rt')
+    mode_file = os.path.join(a.out, 'build_mode.txt'); mode = ('release' if a.release else 'dev') + ('+pgogen' if pgo == 'gen' else '') + ('+iosrt' if ios else '+arm64rt' if arm64 else '+v3rt')
     if (open(mode_file).read().strip() if os.path.exists(mode_file) else 'dev') != mode:
         for f in rt:
             o = os.path.join(objdir, os.path.basename(f) + '.o')
             if os.path.exists(o): os.remove(o)
         print('build mode changed to %s: runtime objects are rebuilt' % mode, flush=True)
     rt += sorted(glob.glob(os.path.join(HERE, 'runtime', 'astc', 'astcenc_*.cpp')))   # Arm ASTC codec, decompress-only
+    ios_target_flags = ['-target', 'arm64-apple-ios' + a.ios_min, '-isysroot', ios_sdk, '-DWZM_IOS=1'] if ios else []
     if arm64:
         cxxflags = ['-w', '-O2', '-std=c++20', '-DASTCENC_DECOMPRESS_ONLY', '-DASTCENC_SSE=0', '-DASTCENC_AVX=0',
                     '-DASTCENC_POPCNT=0', '-DASTCENC_F16C=0', '-DASTCENC_NEON=1', '-DASTCENC_SVE=0',
-                    '-I', os.path.join(HERE, 'runtime')] + (['-mcpu=apple-m1'] if mac else [])
+                    '-I', os.path.join(HERE, 'runtime')] + (['-mcpu=apple-m1'] if darwin else []) + ios_target_flags
     else:
         # the game build already requires AVX2/FMA/BMI2 (main() checks), so the ASTC decoder uses the AVX2 paths too
         cxxflags = ['-w', '-O2', '-std=c++20', '-mavx2', '-mfma', '-mbmi', '-mbmi2', '-mpopcnt', '-mf16c', '-DASTCENC_DECOMPRESS_ONLY', '-DASTCENC_SSE=41', '-DASTCENC_AVX=2',
                     '-DASTCENC_POPCNT=1', '-DASTCENC_F16C=1', '-DASTCENC_NEON=0', '-I', os.path.join(HERE, 'runtime')]
-    cflags = ['-w', '-fno-crash-diagnostics', '-ffp-contract=off', '-fno-strict-aliasing', '-fwrapv', '-I', os.path.join(HERE, 'runtime'), '-I', os.path.join(HERE, 'runtime', 'fsr'), '-I', gen]
+    cflags = ['-w', '-fno-crash-diagnostics', '-ffp-contract=off', '-fno-strict-aliasing', '-fwrapv', '-I', os.path.join(HERE, 'runtime'), '-I', os.path.join(HERE, 'runtime', 'fsr'), '-I', gen] + ios_target_flags
     if win: cflags += ['-D_WIN32_WINNT=0x0A00']
     sdl_libs = []
-    if not win:   # Linux/macOS: window, input, controllers and sound come from SDL2 (runtime/shims_window_sdl.inc, shims_audio.c)
+    if ios:
+        if ios_mvk_inc: cflags += ['-I', ios_mvk_inc]
+    elif not win:   # Linux/macOS: window, input, controllers and sound come from SDL2 (runtime/shims_window_sdl.inc, shims_audio.c)
         def sdl_cfg(arg):
             cmds = (['pkg-config', arg, 'sdl2'], ['sdl2-config', arg]) if mac else (['sdl2-config', arg], ['pkg-config', arg, 'sdl2'])
             for cmd in cmds:
@@ -231,7 +269,7 @@ def main():
     def run_limited(cmd, timeout):
         # like subprocess.run, but on timeout kills the whole process tree (clang may run its compiler as a child process)
         p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors='replace',
-                             preexec_fn=None if (win or mac) else oom_victim)
+                             preexec_fn=None if (win or darwin) else oom_victim)
         proc_of[threading.get_ident()] = p.pid
         try:
             out, _ = p.communicate(timeout=timeout)
@@ -386,8 +424,8 @@ def main():
         return bool(e and len(e) > 4 and e[4]) and os.path.getmtime(obj) < rt_h_mtime
     # generated code is built for x86-64-v3 on x86-64 (AVX2, FMA, BMI, LZCNT) or native ARM64 on Apple Silicon / AArch64.
     # main.c checks the CPU at start on x86-64. The tag below is part of each object's record.
-    GEN_ARCH = (['-mcpu=apple-m1'] if mac else []) if arm64 else ['-march=x86-64-v3']
-    GEN_TAG = 'arm64' if arm64 else 'v3'
+    GEN_ARCH = (['-mcpu=apple-m1'] if darwin else []) if arm64 else ['-march=x86-64-v3']
+    GEN_TAG = ('ios-arm64' if ios else 'arm64') if arm64 else 'v3'
     if pgo != 'gen':                                   # merge the counts of instrumented runs into the profile
         game_dirs = sorted({os.path.abspath(d_) for d_ in (os.path.join(a.out, 'WZM'), os.path.join(HERE, 'output', 'WZM'),
                             os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(a.out))), 'WZM')) if os.path.isdir(d_)})
@@ -427,14 +465,14 @@ def main():
     # bitcode and the link step optimises across files, so small translated functions can be inlined into callers in
     # other files (the register write-back / reload around such a call then mostly disappears).
     lto = (os.environ.get('WZM_LTO') or (open(os.path.join(HERE, 'lto.txt')).read().strip() if os.path.exists(os.path.join(HERE, 'lto.txt')) else '')).lower()
-    if lto == 'thin' and not win and not mac and not shutil.which('ld.lld'):
+    if lto == 'thin' and not win and not darwin and not shutil.which('ld.lld'):
         print('ThinLTO needs lld on Linux (not found): building without it', flush=True); lto = ''
     if lto == 'thin':
         GEN_ARCH = GEN_ARCH + ['-flto=thin']; GEN_TAG = GEN_TAG + ',lto'
         print('ThinLTO: generated code is linked with cross-file optimisation', flush=True)
     # the hand-written runtime is built for the same CPU level as the generated code (2026-12-12; it was plain x86-64).
     # Not main.c (linked separately below): it checks the CPU at start and must still run far enough to say so.
-    RT_ARCH = (['-mcpu=apple-m1'] if mac else []) if arm64 else ['-march=x86-64-v3']
+    RT_ARCH = (['-mcpu=apple-m1'] if darwin else []) if arm64 else ['-march=x86-64-v3']
     def gen_flags(src):
         return GEN_ARCH if re.match(r'(m\d+_)?rec_', os.path.basename(src)) else rel_flags + RT_ARCH   # runtime sources: release define
     def wanted_opt(src):
@@ -496,6 +534,10 @@ def main():
         mem_gate_enter(mem_need_gb(src))       # a compiler runs from here on: take a slot (free memory permitting)
         if src.endswith('.cpp'):
             r = run_limited([cxx] + cxxflags + ['-c', src, '-o', obj + '.tmp'], 1200)
+            if r.returncode != 0: raise RuntimeError('could not compile %s:\n%s' % (src, r.stdout[-4000:]))
+            os.replace(obj + '.tmp', obj); return obj
+        if src.endswith('.m'):
+            r = run_limited([cc, '-O2', '-fobjc-arc'] + cflags + rel_flags + RT_ARCH + ['-c', src, '-o', obj + '.tmp'], 600)
             if r.returncode != 0: raise RuntimeError('could not compile %s:\n%s' % (src, r.stdout[-4000:]))
             os.replace(obj + '.tmp', obj); return obj
         opt = want.split(',')[0]
@@ -618,7 +660,7 @@ def main():
         def mem_gb():
             ms = MS(); ms.dwLength = ctypes.sizeof(MS); ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(ms))
             return ms.ullTotalPhys / 2**30, ms.ullAvailPhys / 2**30
-    elif mac:
+    elif darwin:
         def mem_gb():
             pg = os.sysconf('SC_PAGE_SIZE')
             tot = pg * os.sysconf('SC_PHYS_PAGES') / 2**30
@@ -672,7 +714,7 @@ def main():
         print('NOTE: only %.1f of %.0f GB RAM are free: other programs use the rest, so large files compile one at a '
               'time and this step can take hours. Close other programs (browser, Discord, games, launchers): the build '
               'uses the memory as soon as it is free.' % (free_gb, ram_gb), flush=True)
-    if not win and not mac and ram_gb and ram_gb < 24:
+    if not win and not darwin and ram_gb and ram_gb < 24:
         try: swap_gb = int([l for l in open('/proc/meminfo') if l.startswith('SwapTotal:')][0].split()[1]) / 2**20
         except Exception: swap_gb = -1
         if 0 <= swap_gb < 8:
@@ -742,6 +784,52 @@ def main():
                 with big_gate: return compile_one(src)
             return compile_one(src)
         finally: mem_gate_exit()
+    # Fast iOS rebuild helper: re-stamp pure generated macOS arm64 objects (rec_*, functable, imports_table) to iOS
+    # by updating LC_BUILD_VERSION (platform MACOS=1 -> IOS=2, minos, sdk) in-place (same 24-byte load command size).
+    if ios and a.reuse_macos_gen_objs and os.path.isdir(a.reuse_macos_gen_objs):
+        import struct as _st
+        def _pack_ver(v):
+            parts = [int(x) for x in v.split('.')]
+            while len(parts) < 3: parts.append(0)
+            return (parts[0] << 16) | (parts[1] << 8) | parts[2]
+        ios_minos_u32 = _pack_ver(a.ios_min)
+        ios_sdk_u32 = _pack_ver('16.5')
+        restamp_jobs = []
+        for s in srcs:
+            bn = os.path.basename(s)
+            dst_o = os.path.join(objdir, bn + '.o')
+            src_o = os.path.join(a.reuse_macos_gen_objs, bn + '.o')
+            if os.path.exists(src_o) and not os.path.exists(dst_o):
+                restamp_jobs.append((s, src_o, dst_o))
+        if restamp_jobs:
+            t_rs = time.time()
+            print('iOS: re-stamping %d pure generated arm64 object(s) from %s (LC_BUILD_VERSION MACOS->IOS)...' % (len(restamp_jobs), a.reuse_macos_gen_objs), flush=True)
+            def _restamp(item):
+                s_, so_, do_ = item
+                buf = bytearray(open(so_, 'rb').read())
+                magic, = _st.unpack_from('<I', buf, 0)
+                if magic != 0xfeedfacf:
+                    raise RuntimeError('not a 64-bit Mach-O: %s' % so_)
+                ncmds, sizeofcmds = _st.unpack_from('<II', buf, 16)
+                off = 32
+                patched = False
+                for _ in range(ncmds):
+                    cmd, cmdsize = _st.unpack_from('<II', buf, off)
+                    if cmd == 0x32 and cmdsize >= 24:  # LC_BUILD_VERSION
+                        _st.pack_into('<III', buf, off + 8, 2, ios_minos_u32, ios_sdk_u32)  # PLATFORM_IOS = 2
+                        patched = True
+                        break
+                    off += cmdsize
+                if not patched:
+                    raise RuntimeError('no LC_BUILD_VERSION in %s' % so_)
+                with open(do_ + '.tmp', 'wb') as fh:
+                    fh.write(buf)
+                os.replace(do_ + '.tmp', do_)
+                if re.match(r'(m\d+_)?rec_', os.path.basename(s_)):
+                    record(do_, s_, wanted_opt(s_))
+            with concurrent.futures.ThreadPoolExecutor(a.jobs) as ex:
+                list(ex.map(_restamp, restamp_jobs))
+            print('iOS: re-stamped %d object(s) in %.1f s' % (len(restamp_jobs), time.time() - t_rs), flush=True)
     order = sorted(srcs + rt, key=lambda f: -os.path.getsize(f))
     t0 = time.time(); objs = []; t_stat = t0
     with concurrent.futures.ThreadPoolExecutor(a.jobs) as ex:
@@ -773,10 +861,16 @@ def main():
     exe = os.path.join(a.out, 'wzm.exe' if win else 'wzm')
     if win:
         ldflags = ['-static', '-Wl,--stack,268435456', '-lpthread', '-lws2_32', '-lwinmm', '-lsynchronization', '-luser32', '-lgdi32', '-lbcrypt', '-lwinhttp', '-lpdh', '-lole32', '-liphlpapi']
-    elif mac:
-        ldflags = ['-Wl,-stack_size,0x10000000', '-lm', '-lpthread', '-ldl'] + sdl_libs
-        for rdir in ('/opt/homebrew/lib', '/usr/local/lib'):
-            if os.path.isdir(rdir): ldflags.append('-Wl,-rpath,' + rdir)
+    elif darwin:
+        if ios:
+            ldflags = [ios_mvk, '-lc++', '-lm', '-lpthread',
+                       '-framework', 'UIKit', '-framework', 'Foundation', '-framework', 'Metal',
+                       '-framework', 'QuartzCore', '-framework', 'IOSurface', '-framework', 'CoreGraphics',
+                       '-framework', 'AudioToolbox', '-framework', 'AVFoundation', '-framework', 'GameController']
+        else:
+            ldflags = ['-Wl,-stack_size,0x10000000', '-lm', '-lpthread', '-ldl'] + sdl_libs
+            for rdir in ('/opt/homebrew/lib', '/usr/local/lib'):
+                if os.path.isdir(rdir): ldflags.append('-Wl,-rpath,' + rdir)
         # Mach-O ld64 requires -U for undefined weak externs (ELF/COFF resolve them to NULL automatically).
         weak_syms = {'rt_fn_table_m1', 'rt_fn_count_m1', 'rt_imp_table_m1', 'rt_imp_count_m1',
                      'rt_fn_table_m2', 'rt_fn_count_m2', 'rt_imp_table_m2', 'rt_imp_count_m2'}
@@ -788,7 +882,7 @@ def main():
             ldflags.append('-Wl,-U,_' + sym)
     else:
         ldflags = (['-fuse-ld=lld'] if shutil.which('ld.lld') else []) + ['-lm', '-lpthread', '-ldl'] + sdl_libs
-    if mac:
+    if darwin:
         rsp = os.path.join(a.out, 'link.filelist')   # Apple ld64 -filelist avoids ARG_MAX with thousands of objects
         with open(rsp, 'w') as f:
             for o in objs: f.write('%s\n' % o)
@@ -808,7 +902,7 @@ def main():
         # of that, then 1. Finished modules stay in the cache, so a retry only redoes the rest. (6 jobs from the start
         # took ~2 h for a cold cache.)
         cache = os.path.join(objdir, 'ltocache'); os.makedirs(cache, exist_ok=True)
-        if mac:
+        if darwin:
             lto_link = ['-flto=thin'] + RT_ARCH + ['-Wl,-cache_path_lto,' + cache]
             t_l = time.time()
             run(link(lto_link))

@@ -62,6 +62,19 @@ static const char *vk_loader_used;
 static PFN_GIPA host_gipa;
 static int vk_log_calls;
 
+#ifdef WZM_IOS
+extern void *vkGetInstanceProcAddr(void *instance, const char *pName);
+extern int rt_ios_is_background(void);
+static void *ios_vk_inst;
+static void *get_export(const char *name) {
+    if (!name) return NULL;
+    if (!strcmp(name, "vkGetInstanceProcAddr")) return (void *)vkGetInstanceProcAddr;
+    void *inst = __atomic_load_n(&ios_vk_inst, __ATOMIC_ACQUIRE);
+    void *p = vkGetInstanceProcAddr(inst, name);
+    if (!p && inst) p = vkGetInstanceProcAddr(NULL, name);
+    return p;
+}
+#else
 static void *get_export(const char *name) {
 #ifdef _WIN32
     return vk_lib ? (void *)GetProcAddress((HMODULE)vk_lib, name) : NULL;
@@ -69,6 +82,7 @@ static void *get_export(const char *name) {
     return vk_lib ? dlsym(vk_lib, name) : NULL;
 #endif
 }
+#endif
 static int host_has_instance_ext(const char *n);
 int rt_vk_init(void) {
     static int tried, ok;
@@ -89,6 +103,11 @@ int rt_vk_init(void) {
 #endif
 #ifdef _WIN32
     vk_lib = (void *)LoadLibraryA("vulkan-1.dll");
+#elif defined(WZM_IOS)
+    setenv("MVK_CONFIG_SHOULD_MAXIMIZE_CONCURRENT_COMPILATION", "1", 0);
+    setenv("MVK_CONFIG_LOG_LEVEL", "1", 0);
+    host_gipa = (PFN_GIPA)vkGetInstanceProcAddr;
+    vk_loader_used = "static MoltenVK (iOS)";
 #elif defined(__APPLE__)
     /* macOS / MoltenVK defaults (overridable via environment):
      * - maximize concurrent Metal shader/pipeline compilation to cut in-match hitches
@@ -126,7 +145,7 @@ int rt_vk_init(void) {
     vk_lib = dlopen("libvulkan.so.1", RTLD_NOW | RTLD_LOCAL);
     if (vk_lib) vk_loader_used = "libvulkan.so.1";
 #endif
-    if (vk_lib) host_gipa = (PFN_GIPA)get_export("vkGetInstanceProcAddr");
+    if (!host_gipa && vk_lib) host_gipa = (PFN_GIPA)get_export("vkGetInstanceProcAddr");
     ok = host_gipa != NULL;
     vk_log_calls = getenv("WZM_VK_LOG") != NULL;
     fprintf(stderr, "[vk] host Vulkan loader %s%s%s\n", ok ? "loaded" : "NOT FOUND (install a GPU driver with Vulkan support)",
@@ -192,10 +211,16 @@ int rt_vk_probe_memory(uint64_t *devlocal_mb, uint64_t *usable_mb, char *name, s
     typedef int32_t (*PFN_EPD)(void *, uint32_t *, void **);
     typedef void (*PFN_GP)(void *, void *);
     typedef void (*PFN_DI)(void *, const void *);
-    PFN_CI ci = (PFN_CI)get_export("vkCreateInstance"); PFN_EPD epd = (PFN_EPD)get_export("vkEnumeratePhysicalDevices");
+    PFN_CI ci = (PFN_CI)get_export("vkCreateInstance");
+#ifdef WZM_IOS
+    PFN_EPD epd = NULL; PFN_GP gp = NULL, gmp = NULL; PFN_DI di = NULL;
+    if (!ci) return 0;
+#else
+    PFN_EPD epd = (PFN_EPD)get_export("vkEnumeratePhysicalDevices");
     PFN_GP gp = (PFN_GP)get_export("vkGetPhysicalDeviceProperties"), gmp = (PFN_GP)get_export("vkGetPhysicalDeviceMemoryProperties");
     PFN_DI di = (PFN_DI)get_export("vkDestroyInstance");
     if (!ci || !epd || !gp || !gmp || !di) return 0;
+#endif
     uint8_t ici[64]; memset(ici, 0, sizeof ici); *(int32_t *)ici = 1;   /* VkInstanceCreateInfo: no app info or layers */
     static const char *const pe_ext = "VK_KHR_portability_enumeration";
     if (host_has_instance_ext(pe_ext)) {
@@ -204,6 +229,14 @@ int rt_vk_probe_memory(uint64_t *devlocal_mb, uint64_t *usable_mb, char *name, s
         *(const char *const **)(ici + 56) = &pe_ext;
     }
     void *inst = NULL; if (ci(ici, NULL, &inst) != 0 || !inst) return 0;
+#ifdef WZM_IOS
+    __atomic_store_n(&ios_vk_inst, inst, __ATOMIC_RELEASE);
+    epd = (PFN_EPD)vkGetInstanceProcAddr(inst, "vkEnumeratePhysicalDevices");
+    gp = (PFN_GP)vkGetInstanceProcAddr(inst, "vkGetPhysicalDeviceProperties");
+    gmp = (PFN_GP)vkGetInstanceProcAddr(inst, "vkGetPhysicalDeviceMemoryProperties");
+    di = (PFN_DI)vkGetInstanceProcAddr(inst, "vkDestroyInstance");
+    if (!epd || !gp || !gmp || !di) return 0;
+#endif
     uint32_t n = 0; void *pd[16]; int ok = 0;
     if (epd(inst, &n, NULL) == 0 && n) { if (n > 16) n = 16; if (epd(inst, &n, pd) >= 0 && n) ok = 1; }
     if (ok) {
@@ -222,6 +255,9 @@ int rt_vk_probe_memory(uint64_t *devlocal_mb, uint64_t *usable_mb, char *name, s
         }
     }
     di(inst, NULL);
+#ifdef WZM_IOS
+    __atomic_store_n(&ios_vk_inst, NULL, __ATOMIC_RELEASE);
+#endif
     return ok;
 }
 
@@ -812,6 +848,9 @@ static void h_create_instance(Ctx *c) {
     unlink_stypes(&ps, (uint64_t)(uintptr_t)(ci + 8), dbg, 2);   /* first link lives in our copy */
     if (A(1)) fprintf(stderr, "[vk] vkCreateInstance: guest allocation callbacks replaced by the driver's own\n");
     VkResult r = ((VkResult (*)(void *, void *, void *))ENT()->host)(ci, NULL, P(2));
+#ifdef WZM_IOS
+    if (r == 0 && P(2)) __atomic_store_n(&ios_vk_inst, *(void **)P(2), __ATOMIC_RELEASE);
+#endif
     undo(&ps); free(nl2); free(ne2);
     fprintf(stderr, "[vk] vkCreateInstance -> %d (%u extensions, %u layers)\n", r, ke, kl);
     RET(r);
@@ -994,7 +1033,13 @@ static void h_android_surface(Ctx *c) {   /* (instance, pCreateInfo, pAllocator,
     extern int rt_window_vk_surface(void *, uint64_t *); uint64_t s = 0;
     if (!rt_window_vk_surface(P(0), &s)) { fprintf(stderr, "[vk] cannot create a window surface\n"); RET(VK_ERROR_INITIALIZATION_FAILED); return; }
     *(uint64_t *)P(3) = s;
-    fprintf(stderr, "[vk] window surface created (SDL2)\n");
+    fprintf(stderr, "[vk] window surface created (%s)\n",
+#ifdef WZM_IOS
+            "iOS Metal"
+#else
+            "SDL2"
+#endif
+            );
     RET(0);   /* VK_SUCCESS */
 #endif
 }
@@ -4499,6 +4544,9 @@ static void h_queue_present(Ctx *c) {   /* (queue, pPresentInfo) */
     if (shot_dev_now) { if (ncmd) shot_write(shot_dev_now, shot_fence_now); shot_pending = 0; }
     static uint64_t pshot_wait;
     if (rt_shot_request && !ncmd) { rt_shot_request = 0; pthread_mutex_lock(&vk_mu); plain_shot(A(0), pi, &pshot_wait); pthread_mutex_unlock(&vk_mu); }
+#ifdef WZM_IOS
+    while (rt_ios_is_background()) usleep(20000);
+#endif
     VkResult pr = ((VkResult (*)(uint64_t, void *))ENT()->host)(A(0), pi);
     {   /* F11 switched the window: if the driver still takes frames of the old size, report the swapchain out of date
          * (as most drivers do), so the game makes one for the new size (h_create_swapchain). Only for a swapchain of

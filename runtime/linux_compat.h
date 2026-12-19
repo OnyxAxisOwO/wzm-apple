@@ -22,7 +22,19 @@
 #include <sys/types.h>
 #ifdef __APPLE__
 #include <mach/mach.h>
+#ifdef WZM_IOS
+#include <mach/vm_map.h>
+typedef vm_address_t wzm_vm_addr_t;
+typedef vm_size_t wzm_vm_size_t;
+#define wzm_vm_read_overwrite(t, a, s, d, o) vm_read_overwrite((t), (a), (s), (d), (o))
+#define wzm_vm_region(t, a, s, f, i, c, o) vm_region_64((t), (a), (s), (f), (i), (c), (o))
+#else
 #include <mach/mach_vm.h>
+typedef mach_vm_address_t wzm_vm_addr_t;
+typedef mach_vm_size_t wzm_vm_size_t;
+#define wzm_vm_read_overwrite(t, a, s, d, o) mach_vm_read_overwrite((t), (a), (s), (d), (o))
+#define wzm_vm_region(t, a, s, f, i, c, o) mach_vm_region((t), (a), (s), (f), (i), (c), (o))
+#endif
 #else
 /* declared here: _GNU_SOURCE (which exposes them in <sys/uio.h>) comes too late once rt.h pulled in the libc headers */
 extern ssize_t process_vm_readv(pid_t, const struct iovec *, unsigned long, const struct iovec *, unsigned long, unsigned long);
@@ -61,8 +73,8 @@ static inline int IsBadReadPtr(const void *p, size_t n) {
     if (e < a) return 1;
 #ifdef __APPLE__
     for (uintptr_t q = a; q < e; q = (q | (pg - 1)) + 1) {
-        unsigned char b; mach_vm_size_t got = 0;
-        if (mach_vm_read_overwrite(mach_task_self(), (mach_vm_address_t)q, 1, (mach_vm_address_t)&b, &got) != KERN_SUCCESS || got != 1) return 1;
+        unsigned char b; wzm_vm_size_t got = 0;
+        if (wzm_vm_read_overwrite(mach_task_self(), (wzm_vm_addr_t)q, 1, (wzm_vm_addr_t)&b, &got) != KERN_SUCCESS || got != 1) return 1;
     }
 #else
     for (uintptr_t q = a; q < e; q = (q | (pg - 1)) + 1) {
@@ -79,13 +91,13 @@ static inline int IsBadWritePtr(void *p, size_t n) {
     if (e < a) return 1;
 #ifdef __APPLE__
     for (uintptr_t q = a & ~(pg - 1); q < e; ) {
-        mach_vm_address_t addr = (mach_vm_address_t)q; mach_vm_size_t sz = 0;
+        wzm_vm_addr_t addr = (wzm_vm_addr_t)q; wzm_vm_size_t sz = 0;
         vm_region_basic_info_data_64_t info; mach_msg_type_number_t cnt = VM_REGION_BASIC_INFO_COUNT_64;
         mach_port_t obj = MACH_PORT_NULL;
-        if (mach_vm_region(mach_task_self(), &addr, &sz, VM_REGION_BASIC_INFO_64, (vm_region_info_t)&info, &cnt, &obj) != KERN_SUCCESS) return 1;
+        if (wzm_vm_region(mach_task_self(), &addr, &sz, VM_REGION_BASIC_INFO_64, (vm_region_info_t)&info, &cnt, &obj) != KERN_SUCCESS) return 1;
         if (obj != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), obj);
-        if (addr > (mach_vm_address_t)q || (info.protection & (VM_PROT_READ | VM_PROT_WRITE)) != (VM_PROT_READ | VM_PROT_WRITE)) return 1;
-        if (addr + sz <= (mach_vm_address_t)q) return 1;
+        if (addr > (wzm_vm_addr_t)q || (info.protection & (VM_PROT_READ | VM_PROT_WRITE)) != (VM_PROT_READ | VM_PROT_WRITE)) return 1;
+        if (addr + sz <= (wzm_vm_addr_t)q) return 1;
         q = (uintptr_t)(addr + sz);
     }
 #else
@@ -131,12 +143,12 @@ static inline BOOL VirtualFree(void *addr, SIZE_T size, DWORD type) {
 #ifdef __APPLE__
     if (type & MEM_DECOMMIT) return mprotect(addr, size, PROT_NONE) == 0 && madvise(addr, size, MADV_FREE) == 0;
     if (!size) {
-        mach_vm_address_t a = (mach_vm_address_t)(uintptr_t)addr; mach_vm_size_t sz = 0;
+        wzm_vm_addr_t a = (wzm_vm_addr_t)(uintptr_t)addr; wzm_vm_size_t sz = 0;
         vm_region_basic_info_data_64_t info; mach_msg_type_number_t cnt = VM_REGION_BASIC_INFO_COUNT_64;
         mach_port_t obj = MACH_PORT_NULL;
-        if (mach_vm_region(mach_task_self(), &a, &sz, VM_REGION_BASIC_INFO_64, (vm_region_info_t)&info, &cnt, &obj) != KERN_SUCCESS) return FALSE;
+        if (wzm_vm_region(mach_task_self(), &a, &sz, VM_REGION_BASIC_INFO_64, (vm_region_info_t)&info, &cnt, &obj) != KERN_SUCCESS) return FALSE;
         if (obj != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), obj);
-        if (a != (mach_vm_address_t)(uintptr_t)addr || !sz) return FALSE;
+        if (a != (wzm_vm_addr_t)(uintptr_t)addr || !sz) return FALSE;
         size = (SIZE_T)sz;
     }
 #else
@@ -157,18 +169,18 @@ static inline SIZE_T VirtualQuery(const void *p, MEMORY_BASIC_INFORMATION *mi, S
     memset(mi, 0, sizeof *mi);
     uintptr_t a = (uintptr_t)p & ~(uintptr_t)(lc_page() - 1);
 #ifdef __APPLE__
-    mach_vm_address_t addr = (mach_vm_address_t)a; mach_vm_size_t rsz = 0;
+    wzm_vm_addr_t addr = (wzm_vm_addr_t)a; wzm_vm_size_t rsz = 0;
     vm_region_basic_info_data_64_t info; mach_msg_type_number_t cnt = VM_REGION_BASIC_INFO_COUNT_64;
     mach_port_t obj = MACH_PORT_NULL;
-    kern_return_t kr = mach_vm_region(mach_task_self(), &addr, &rsz, VM_REGION_BASIC_INFO_64, (vm_region_info_t)&info, &cnt, &obj);
+    kern_return_t kr = wzm_vm_region(mach_task_self(), &addr, &rsz, VM_REGION_BASIC_INFO_64, (vm_region_info_t)&info, &cnt, &obj);
     if (obj != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), obj);
-    if (kr != KERN_SUCCESS || addr > (mach_vm_address_t)a) {
+    if (kr != KERN_SUCCESS || addr > (wzm_vm_addr_t)a) {
         mi->BaseAddress = (void *)a; mi->State = MEM_FREE; mi->Protect = PAGE_NOACCESS;
-        mi->RegionSize = (kr == KERN_SUCCESS && addr > (mach_vm_address_t)a) ? (SIZE_T)(addr - (mach_vm_address_t)a) : lc_page();
+        mi->RegionSize = (kr == KERN_SUCCESS && addr > (wzm_vm_addr_t)a) ? (SIZE_T)(addr - (wzm_vm_addr_t)a) : lc_page();
         return sizeof *mi;
     }
     int r = (info.protection & VM_PROT_READ) != 0, w = (info.protection & VM_PROT_WRITE) != 0, x = (info.protection & VM_PROT_EXECUTE) != 0;
-    mi->BaseAddress = (void *)a; mi->AllocationBase = (void *)(uintptr_t)addr; mi->RegionSize = (SIZE_T)(addr + rsz - (mach_vm_address_t)a);
+    mi->BaseAddress = (void *)a; mi->AllocationBase = (void *)(uintptr_t)addr; mi->RegionSize = (SIZE_T)(addr + rsz - (wzm_vm_addr_t)a);
     mi->Protect = mi->AllocationProtect = !r && !w && !x ? PAGE_NOACCESS : x ? (w ? PAGE_EXECUTE_READWRITE : PAGE_EXECUTE_READ) : (w ? PAGE_READWRITE : PAGE_READONLY);
     mi->State = (!r && !w && !x) ? MEM_RESERVE : MEM_COMMIT; mi->Type = 0x20000;   /* MEM_PRIVATE */
     return sizeof *mi;

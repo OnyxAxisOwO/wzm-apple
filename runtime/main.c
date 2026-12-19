@@ -16,7 +16,7 @@
 #include <time.h>
 #include <unistd.h>
 #include <math.h>
-#ifdef __APPLE__
+#if defined(__APPLE__) && !defined(WZM_IOS)
 #include <SDL_locale.h>
 #endif
 
@@ -256,7 +256,12 @@ static int rt_os_prefers_zh(void) {
     for (int i = 0; i < 3; i++) {
         if (envs[i] && *envs[i] && rt_lang_is_zh_tag(envs[i])) { zh = 1; break; }
     }
-#ifdef __APPLE__
+#ifdef WZM_IOS
+    if (!zh) {
+        extern int rt_ios_preferred_lang_is_zh(void);
+        if (rt_ios_preferred_lang_is_zh()) zh = 1;
+    }
+#elif defined(__APPLE__)
     if (!zh) {
         SDL_Locale *locs = SDL_GetPreferredLocales();
         if (locs) {
@@ -759,7 +764,11 @@ static void stage4(Ctx *c) {
               rt_vk_frame_stats(1, &fps, &avg, &mx, &tot);
               int ncores; double cpu = rt_cpu_percent(1, &ncores);
               fprintf(stderr, "[boot] still running after %.0f s | %.1f fps (frame %.1f ms avg, %.0f ms worst, %lld frames) | CPU %.0f%% of %d00%%%s\n",
-                      now_s() - t0, fps, avg, mx, tot, cpu, ncores, mem); }
+                      now_s() - t0, fps, avg, mx, tot, cpu, ncores, mem);
+#ifdef WZM_IOS
+              { static int dumped0 = 0; if (tot == 0 && !dumped0) { dumped0 = 1; rt_dump_threads(); } }
+#endif
+              }
             { extern void rt_net_report(void); rt_net_report(); }
             if ((int)(now_s() - t0 + 0.5) % 30 == 0) { extern void rt_io_report(void); rt_io_report(); extern void rt_sleep_report(void); rt_sleep_report(); extern void rt_vk_report(void); rt_vk_report();
                 extern void rt_pcache_report(char *, size_t); char pc[384]; rt_pcache_report(pc, sizeof pc); fprintf(stderr, "[pcache] %s\n", pc); }
@@ -1681,7 +1690,12 @@ static void rt_log_device(void) {
     sz = sizeof model; sysctlbyname("hw.model", model, &sz, NULL, 0);
     int ncpu = 0; sz = sizeof ncpu; sysctlbyname("hw.logicalcpu", &ncpu, &sz, NULL, 0);
     uint64_t mem = 0; sz = sizeof mem; sysctlbyname("hw.memsize", &mem, &sz, NULL, 0);
-    fprintf(stderr, "[device] macOS %s (arm64), machine %s, CPU %s (%d cores), RAM %llu MB\n",
+    fprintf(stderr, "[device] %s %s (arm64), machine %s, CPU %s (%d cores), RAM %llu MB\n",
+#ifdef WZM_IOS
+            "iOS",
+#else
+            "macOS",
+#endif
             osver, model, brand, ncpu, (unsigned long long)(mem >> 20));
     fflush(stderr);
 }
@@ -1711,7 +1725,11 @@ static void lx_big_stack(char **argv) {
  * defaults (the test scripts choose); WZM_DEFAULTS=1 / 0 switches this on / off in any build. */
 static void env_defaults(void) {
     const char *e = getenv("WZM_DEFAULTS");
+#ifndef WZM_IOS
     if (e && *e ? !strcmp(e, "0") : WZM_DEV) return;
+#else
+    if (e && *e && !strcmp(e, "0")) return;
+#endif
     extern const char *rt_setting(const char *, const char *, const char *);
     const char *d[][2] = { { "WZM_RUN_SECONDS", "100000000" }, { "WZM_ZONE_SURVIVE", "1" }, { "WZM_NET_BLOCK", "codefusion" }, { "WZM_APP_TASKS", "1" },
         { "WZM_NO_EXIT", "1" }, { "WZM_UNKNOWN_CALL", "skip" }, { "WZM_DUMP_INDEX", "0" }, { "WZM_OFFLINE", strcmp(rt_setting("launcher", "offline", "1"), "0") ? "1" : "0" } };
@@ -1726,7 +1744,9 @@ static void env_defaults(void) {
     }
     if (set[0]) fprintf(stderr, "[boot] started without the launcher, its options are used:%s\n", set);
 }
-#ifdef __APPLE__
+#ifdef WZM_IOS
+int rt_wzm_main(int argc, char **argv) {
+#elif defined(__APPLE__)
 static int wzm_main(int argc, char **argv) {
 #else
 int main(int argc, char **argv) {
@@ -1816,7 +1836,7 @@ int main(int argc, char **argv) {
     { extern void rt_pcache_save(void); rt_pcache_save(); extern void rt_log_flush(void); rt_log_flush(); }
     return 0;
 }
-#ifdef __APPLE__
+#if defined(__APPLE__) && !defined(WZM_IOS)
 /* On macOS, AppKit/Cocoa requires SDL2 window creation, event pumping, and Vulkan Metal surface
  * creation to run on OS thread 0 (the main thread). Run wzm_main() on a 64 MB worker thread and
  * keep OS thread 0 inside rt_mac_window_main_loop() (runtime/shims_window_sdl.inc). */

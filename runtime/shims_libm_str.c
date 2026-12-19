@@ -150,7 +150,14 @@ void imp_gettimeofday(Ctx *c) {
     RET(0);
 }
 void imp_time(Ctx *c) { time_t t = time(NULL); if (A(0)) st64(A(0), (uint64_t)(int64_t)t); RET((int64_t)t); }
-void imp_clock(Ctx *c) { RET((int64_t)clock() * (1000000 / CLOCKS_PER_SEC)); }
+void imp_clock(Ctx *c) {
+#ifdef WZM_IOS
+    struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t);
+    RET((int64_t)t.tv_sec * 1000000ll + (int64_t)(t.tv_nsec / 1000));
+#else
+    RET((int64_t)clock() * (1000000 / CLOCKS_PER_SEC));
+#endif
+}
 /* Sleeps. Windows Sleep() takes whole milliseconds: usleep(500) used to become Sleep(0) (a yield, so the caller spins)
  * and usleep(1500) Sleep(1) (1-2 ms). [debug] precise_sleep (default 1, live): sleeps of the requested length on a
  * high-resolution waitable timer, as on Android. Counters per length class: rt_sleep_report(). */

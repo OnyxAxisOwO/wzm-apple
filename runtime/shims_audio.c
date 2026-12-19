@@ -255,6 +255,161 @@ void imp_AAudioStream_waitForStateChange(Ctx *c) {   /* (stream, inputState, *ne
     if (A(2)) st32(A(2), (uint32_t)s->state);
     RET(s->state == in ? AAUDIO_ERROR_TIMEOUT : AAUDIO_OK);
 }
+#elif defined(WZM_IOS)
+#include <pthread.h>
+#include <unistd.h>
+extern void *rt_ios_audio_open(int rate, int ch, int is_float, int burst_frames);
+extern void  rt_ios_audio_start(void *h);
+extern void  rt_ios_audio_stop(void *h);
+extern int   rt_ios_audio_queued_frames(void *h);
+extern int   rt_ios_audio_enqueue(void *h, const void *pcm, int frames);
+extern void  rt_ios_audio_close(void *h);
+extern int   rt_ios_is_background(void);
+#define SMAGIC 0x4d41455254534141ull
+typedef struct {
+    uint64_t magic;
+    Builder b;
+    int32_t rate, ch, fmt, frame_bytes, burst, buf_frames, buf_size;
+    volatile int32_t state, want;
+    volatile int64_t written, played_pos, played_ns, xruns;
+    pthread_t thread, self; volatile int ready, ok, have_self;
+    void *dev;
+    volatile float volume;
+} Stream;
+static void call_error_cb(Ctx *c, Stream *s, int err) {
+    if (!s->b.err_cb) return;
+    c->x[0] = (uint64_t)(uintptr_t)s; c->x[1] = s->b.err_ud; c->x[2] = (uint64_t)(int64_t)err; c->x[30] = 0;
+    rt_call(c, s->b.err_cb);
+}
+static void *stream_thread(void *arg) {
+    Stream *s = arg;
+    s->self = pthread_self(); s->have_self = 1;
+    int lat_ms = atoi(rt_setting("audio", "latency_ms", "40")); if (lat_ms < 10) lat_ms = 10; if (lat_ms > 500) lat_ms = 500;
+    s->burst = s->b.frames_per_cb > 0 ? s->b.frames_per_cb : s->rate / 50;
+    if (s->burst < 256) s->burst = 256;
+    s->buf_frames = s->rate * lat_ms / 1000; if (s->buf_frames < 2 * s->burst) s->buf_frames = 2 * s->burst;
+    s->buf_size = s->buf_frames;
+    s->dev = rt_ios_audio_open(s->rate, s->ch, s->fmt == FMT_FLOAT ? 1 : 0, s->burst);
+    if (s->dev) s->ok = 1;
+    else fprintf(stderr, "[audio] iOS AudioQueue output failed: %d Hz, %d channels, %s\n", s->rate, s->ch, s->fmt == FMT_FLOAT ? "float" : "16-bit");
+    __atomic_store_n(&s->ready, 1, __ATOMIC_SEQ_CST);
+    if (!s->dev) return NULL;
+    Ctx *c = rt_new_thread_ctx();
+    uint8_t *tmp = calloc((size_t)s->burst + 4096, (size_t)s->frame_bytes);
+    int running = 0, ncb = 0;
+    for (;;) {
+        int32_t w = s->want;
+        if (w < 0) break;
+        if (rt_ios_is_background()) {
+            if (running) { rt_ios_audio_stop(s->dev); running = 0; }
+            usleep(20000);
+            continue;
+        }
+        if (w == 1 && !running) { rt_ios_audio_start(s->dev); running = 1; s->state = ST_STARTED; }
+        else if (w == 0 && running) { rt_ios_audio_stop(s->dev); running = 0; s->state = ST_STOPPED; }
+        if (!running) { usleep(2000); continue; }
+        int32_t queued = rt_ios_audio_queued_frames(s->dev);
+        if (queued == 0 && ncb > 0) s->xruns++;
+        s->played_pos = s->written - queued; s->played_ns = mono_ns();
+        int32_t n = s->burst; int stop_cb = 0;
+        while (queued + n <= s->buf_size + n / 2 && !stop_cb && s->want == 1 && !rt_ios_is_background()) {
+            int32_t r = 0;
+            if (s->b.data_cb) {
+                c->x[0] = (uint64_t)(uintptr_t)s; c->x[1] = s->b.data_ud; c->x[2] = (uint64_t)(uintptr_t)tmp; c->x[3] = (uint64_t)n; c->x[30] = 0;
+                rt_call(c, s->b.data_cb); r = (int32_t)c->x[0];
+                if (!ncb++) { fprintf(stderr, "[audio] first sound callback (iOS AudioQueue): %d frames\n", n); fflush(stderr); }
+            } else memset(tmp, 0, (size_t)n * s->frame_bytes);
+            float vol = s->volume;
+            if (vol < 0.999f) {
+                if (s->fmt == FMT_FLOAT) { float *f = (float *)tmp; for (int i = 0; i < n * s->ch; i++) f[i] *= vol; }
+                else { int16_t *q = (int16_t *)tmp; for (int i = 0; i < n * s->ch; i++) q[i] = (int16_t)(q[i] * vol); }
+            }
+            if (rt_ios_audio_enqueue(s->dev, tmp, n) != 0) break;
+            s->written += n; queued += n;
+            if (r == 1) stop_cb = 1;
+        }
+        if (stop_cb) { rt_ios_audio_stop(s->dev); running = 0; s->want = 0; s->state = ST_STOPPED; continue; }
+        usleep(2000);
+    }
+    if (running) rt_ios_audio_stop(s->dev);
+    rt_ios_audio_close(s->dev); s->dev = NULL;
+    free(tmp);
+    rt_release_thread_ctx(c);
+    return NULL;
+}
+static int on_own_thread(Stream *s) { return s->have_self && pthread_equal(s->self, pthread_self()); }
+static Stream *S(Ctx *c) { Stream *s = P(0); return s && s->magic == SMAGIC ? s : NULL; }
+void imp_AAudioStreamBuilder_openStream(Ctx *c) {
+    Builder *b = P(0); if (A(1)) st64(A(1), 0);
+    static int enabled = -1; if (enabled < 0) enabled = atoi(rt_setting("audio", "enabled", "1"));
+    if (!b) { RET(AAUDIO_ERROR_ILLEGAL_ARGUMENT); return; }
+    if (b->dir == 1 || !enabled) {
+        fprintf(stderr, "[audio] %s stream requested: unavailable\n", b->dir == 1 ? "input (microphone)" : "output (sound off in settings)");
+        RET(AAUDIO_ERROR_UNAVAILABLE); return; }
+    Stream *s = calloc(1, sizeof *s); s->magic = SMAGIC; s->b = *b;
+    s->rate = b->rate > 0 ? b->rate : 48000; s->ch = b->ch > 0 ? b->ch : 2; s->fmt = b->fmt == FMT_I16 ? FMT_I16 : FMT_FLOAT;
+    if (s->ch > 8) s->ch = 8;
+    s->frame_bytes = s->ch * (s->fmt == FMT_FLOAT ? 4 : 2);
+    { int v = atoi(rt_setting("audio", "volume", "100")); if (v < 0) v = 0; if (v > 100) v = 100; s->volume = v / 100.0f; }
+    pthread_attr_t at; pthread_attr_init(&at);
+    pthread_attr_setstacksize(&at, 2 << 20);
+    int e = pthread_create(&s->thread, &at, stream_thread, s); pthread_attr_destroy(&at);
+    if (e) { s->magic = 0; free(s); RET(AAUDIO_ERROR_UNAVAILABLE); return; }
+    for (int i = 0; i < 5000 && !__atomic_load_n(&s->ready, __ATOMIC_SEQ_CST); i++) usleep(1000);
+    if (!s->ok) { pthread_join(s->thread, NULL); s->magic = 0; free(s); RET(AAUDIO_ERROR_UNAVAILABLE); return; }
+    s->state = ST_OPEN;
+    fprintf(stderr, "[audio] output stream open: %d Hz, %d channels, %s, %d frames per callback, %d frames queued (iOS AudioQueue)\n",
+            s->rate, s->ch, s->fmt == FMT_FLOAT ? "float" : "16-bit", s->burst, s->buf_frames);
+    fflush(stderr);
+    st64(A(1), (uint64_t)(uintptr_t)s); RET(AAUDIO_OK);
+}
+void imp_AAudioStream_requestStart(Ctx *c) {
+    Stream *s = S(c); if (!s) { RET(AAUDIO_ERROR_INVALID_STATE); return; }
+    if (s->state == ST_DISCONNECTED) { RET(AAUDIO_ERROR_DISCONNECTED); return; }
+    s->state = ST_STARTING; s->want = 1;
+    if (!on_own_thread(s)) for (int i = 0; i < 200 && s->state == ST_STARTING; i++) usleep(1000);
+    RET(AAUDIO_OK);
+}
+void imp_AAudioStream_requestStop(Ctx *c) {
+    Stream *s = S(c); if (!s) { RET(AAUDIO_ERROR_INVALID_STATE); return; }
+    if (s->state == ST_STARTED || s->state == ST_STARTING) { s->state = ST_STOPPING; s->want = 0; }
+    if (!on_own_thread(s)) for (int i = 0; i < 200 && s->state == ST_STOPPING; i++) usleep(1000);
+    RET(AAUDIO_OK);
+}
+void imp_AAudioStream_close(Ctx *c) {
+    Stream *s = S(c); if (!s) { RET(AAUDIO_ERROR_INVALID_STATE); return; }
+    s->state = ST_CLOSING; s->want = -1;
+    if (!on_own_thread(s)) { pthread_join(s->thread, NULL); s->magic = 0; free(s); }
+    else pthread_detach(s->thread);
+    RET(AAUDIO_OK);
+}
+void imp_AAudioStream_getState(Ctx *c) { Stream *s = S(c); RET(s ? s->state : ST_CLOSED); }
+void imp_AAudioStream_getSampleRate(Ctx *c) { Stream *s = S(c); RET(s ? s->rate : 48000); }
+void imp_AAudioStream_getChannelCount(Ctx *c) { Stream *s = S(c); RET(s ? s->ch : 2); }
+void imp_AAudioStream_getFormat(Ctx *c) { Stream *s = S(c); RET(s ? s->fmt : FMT_FLOAT); }
+void imp_AAudioStream_getFramesPerBurst(Ctx *c) { Stream *s = S(c); RET(s ? s->burst : 480); }
+void imp_AAudioStream_getBufferSizeInFrames(Ctx *c) { Stream *s = S(c); RET(s ? s->buf_size : 0); }
+void imp_AAudioStream_getBufferCapacityInFrames(Ctx *c) { Stream *s = S(c); RET(s ? s->buf_frames : 0); }
+void imp_AAudioStream_setBufferSizeInFrames(Ctx *c) {
+    Stream *s = S(c); if (!s) { RET(AAUDIO_ERROR_INVALID_STATE); return; }
+    int32_t want = (int32_t)A(1); if (want >= 2 * s->burst && want <= s->buf_frames) s->buf_size = want; RET(s->buf_size);
+}
+void imp_AAudioStream_getFramesWritten(Ctx *c) { Stream *s = S(c); RET(s ? s->written : 0); }
+void imp_AAudioStream_getXRunCount(Ctx *c) { Stream *s = S(c); RET(s ? (int32_t)s->xruns : 0); }
+void imp_AAudioStream_getDeviceId(Ctx *c) { RET(S(c) ? 1 : 0); }
+void imp_AAudioStream_getSessionId(Ctx *c) { (void)c; RET(-1); }
+void imp_AAudioStream_getPerformanceMode(Ctx *c) { Stream *s = S(c); RET(s ? s->b.perf : 10); }
+void imp_AAudioStream_getTimestamp(Ctx *c) {
+    Stream *s = S(c); if (!s || s->state != ST_STARTED || !s->played_ns) { RET(AAUDIO_ERROR_INVALID_STATE); return; }
+    if (A(2)) st64(A(2), (uint64_t)s->played_pos); if (A(3)) st64(A(3), (uint64_t)s->played_ns); RET(AAUDIO_OK);
+}
+void imp_AAudioStream_waitForStateChange(Ctx *c) {
+    Stream *s = S(c); if (!s) { RET(AAUDIO_ERROR_INVALID_STATE); return; }
+    int32_t in = (int32_t)A(1); int64_t to = (int64_t)A(3), t0 = mono_ns();
+    while (s->state == in && mono_ns() - t0 < to) usleep(1000);
+    if (A(2)) st32(A(2), (uint32_t)s->state);
+    RET(s->state == in ? AAUDIO_ERROR_TIMEOUT : AAUDIO_OK);
+}
 #else   /* Linux: SDL2 audio. Same design as WASAPI above: one host thread per stream owns an SDL output device in the
          * stream's format (SDL converts to the device), keeps about latency_ms of sound queued and calls the game's data
          * callback for more. A lost device reports AAUDIO_ERROR_DISCONNECTED and the game reopens its stream. */

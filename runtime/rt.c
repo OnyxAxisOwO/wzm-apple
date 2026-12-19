@@ -907,7 +907,21 @@ void rt_dump_threads(void) {
             fprintf(stderr, "[threads]   #%d %-16s waiting in %s (called from 0x%llx)%s\n", t->id, t->name[0] ? t->name : "?", w,
                        (unsigned long long)(t->wait_lr - rt_img_base), chain);
         }
-        else fprintf(stderr, "[threads]   #%d %-16s running guest code\n", t->id, t->name[0] ? t->name : "?");
+        else {
+            char chain[400]; int o = 0; uint64_t fp = t->c ? t->c->x[29] : 0;
+            uint64_t cur_lr = t->c ? t->c->x[30] : 0;
+            if (cur_lr >= rt_img_base && cur_lr < rt_img_base + rt_img_size)
+                o += snprintf(chain + o, sizeof chain - o, " lr=0x%llx", (unsigned long long)(cur_lr - rt_img_base));
+            for (int k = 0; k < 6 && fp && !(fp & 7); k++) {
+                if (IsBadReadPtr((void *)(uintptr_t)fp, 16)) break;
+                uint64_t lr = ((uint64_t *)(uintptr_t)fp)[1], nfp = ((uint64_t *)(uintptr_t)fp)[0];
+                if (lr >= rt_img_base && lr < rt_img_base + rt_img_size)
+                    o += snprintf(chain + o, sizeof chain - o, " <- 0x%llx", (unsigned long long)(lr - rt_img_base));
+                if (nfp <= fp) break; fp = nfp;
+            }
+            chain[o] = 0;
+            fprintf(stderr, "[threads]   #%d %-16s running guest code%s\n", t->id, t->name[0] ? t->name : "?", chain);
+        }
     }
 }
 /* Sampling profiler for busy threads: the recompiled code stores the return address (x30) into the
@@ -1713,6 +1727,10 @@ static void crash_sig(int sig, siginfo_t *si, void *uc_) {
 #endif
     crash_report(sig == SIGSEGV ? "access violation" : sig == SIGILL ? "illegal instruction" : sig == SIGFPE ? "arithmetic fault" : "bus error",
                  pc, (uint64_t)(uintptr_t)si->si_addr);
+#ifdef WZM_IOS
+    fflush(stderr);
+    usleep(25000000);
+#endif
     signal(sig, SIG_DFL); raise(sig);
 }
 void rt_install_crash_reporter(void) {

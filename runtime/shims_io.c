@@ -43,7 +43,9 @@ typedef struct _stat64 hstat_t;
 #define HOST_BINARY _O_BINARY
 #else
 #include <unistd.h>
+#ifndef WZM_IOS
 #include <spawn.h>
+#endif
 #include <sys/wait.h>
 #include <dirent.h>
 #include <sys/mman.h>
@@ -56,6 +58,7 @@ typedef struct _stat64 hstat_t;
 #include <poll.h>
 #ifdef __APPLE__
 #include <sys/resource.h>
+#include <sys/sysctl.h>
 #ifndef MSG_NOSIGNAL
 #define MSG_NOSIGNAL 0
 #endif
@@ -1391,9 +1394,22 @@ static uint64_t do_mmap(uint64_t addr, uint64_t len, int prot, int flags, int64_
     if (flags & G_MAP_FIXED) {
         if (addr & 4095) { errno = EINVAL; return ~0ull; }
         if ((addr & 16383) == 0 && (plen & 16383) == 0) {
-            void *m = mmap((void *)(uintptr_t)addr, plen, prot == G_PROT_NONE ? PROT_NONE : PROT_READ | PROT_WRITE,
+            int hprot = prot == G_PROT_NONE ? PROT_NONE : PROT_READ | PROT_WRITE;
+            void *m = mmap((void *)(uintptr_t)addr, plen, hprot,
                            MAP_FIXED | MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-            if (m == MAP_FAILED) { errno = rt_lx_errno(errno); return ~0ull; }
+            if (m == MAP_FAILED) {
+                /* Fallback for iOS kernels where MAP_FIXED over an existing reservation fails:
+                 * flip protection in-place with mprotect (and zero newly committed pages). */
+                if (mprotect((void *)(uintptr_t)addr, plen, hprot) == 0) {
+                    if (hprot != PROT_NONE) memset((void *)(uintptr_t)addr, 0, (size_t)plen);
+                    m = (void *)(uintptr_t)addr;
+                } else {
+                    int e0 = errno;
+                    fprintf(stderr, "[mm] FAIL mmap(FIXED %#llx, %#llx, prot %d) errno=%d\n",
+                            (unsigned long long)addr, (unsigned long long)plen, prot, e0);
+                    errno = rt_lx_errno(e0); return ~0ull;
+                }
+            }
             p = (uint64_t)(uintptr_t)m;
         } else {
             /* Apple Silicon uses 16 KB pages while Android uses 4 KB. Handle sub-page MAP_FIXED without
@@ -1407,7 +1423,12 @@ static uint64_t do_mmap(uint64_t addr, uint64_t len, int prot, int flags, int64_
                     if (mprotect((void *)(uintptr_t)pg, 16384, PROT_READ | PROT_WRITE) != 0) {
                         void *m = mmap((void *)(uintptr_t)pg, 16384, PROT_READ | PROT_WRITE,
                                        MAP_FIXED | MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-                        if (m == MAP_FAILED) { errno = rt_lx_errno(errno); return ~0ull; }
+                        if (m == MAP_FAILED) {
+                            int e0 = errno;
+                            fprintf(stderr, "[mm] FAIL mmap(SUB %#llx, %#llx, prot %d) errno=%d\n",
+                                    (unsigned long long)addr, (unsigned long long)plen, prot, e0);
+                            errno = rt_lx_errno(e0); return ~0ull;
+                        }
                     }
                 }
                 memset((void *)(uintptr_t)addr, 0, (size_t)plen);
@@ -1418,7 +1439,12 @@ static uint64_t do_mmap(uint64_t addr, uint64_t len, int prot, int flags, int64_
         uint64_t hlen = (plen + 16383ull) & ~16383ull;
         void *m = mmap(NULL, hlen, prot == G_PROT_NONE ? PROT_NONE : PROT_READ | PROT_WRITE,
                        MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-        if (m == MAP_FAILED) { errno = rt_lx_errno(errno); return ~0ull; }
+        if (m == MAP_FAILED) {
+            int e0 = errno;
+            fprintf(stderr, "[mm] FAIL mmap(NULL, %#llx, prot %d, flags %#x) errno=%d\n",
+                    (unsigned long long)hlen, prot, flags, e0);
+            errno = rt_lx_errno(e0); return ~0ull;
+        }
         p = (uint64_t)(uintptr_t)m;
     }
 #else
@@ -1675,6 +1701,22 @@ void rt_prepare_procfs(void) {
                       (unsigned long long)us, cap < tot ? "" : ": no cap needed");
               if (cap < tot) { tot = cap; fprintf(stderr, "[mem] phone memory capped to %ld MB to fit this GPU ([game] memory_mb overrides)\n", tot); }
           } else fprintf(stderr, "[mem] GPU memory probe failed: keeping %ld MB\n", tot); }
+#ifdef WZM_IOS
+      if (!by_hand) {
+          /* On iOS, cap reported phone RAM safely below physical RAM to avoid Jetsam OOM kills */
+          uint64_t phys_b = 0; size_t psz = sizeof phys_b;
+          if (sysctlbyname("hw.memsize", &phys_b, &psz, NULL, 0) == 0 && phys_b > 0) {
+              long phys_mb = (long)(phys_b >> 20);
+              long ios_cap = phys_mb > 2500 ? phys_mb - 2000 : 4000;
+              if (ios_cap > 8000) ios_cap = 8000;
+              if (ios_cap < 4000) ios_cap = 4000;
+              if (ios_cap < tot) {
+                  tot = ios_cap;
+                  fprintf(stderr, "[mem] iOS physical RAM %ld MB -> phone memory capped to %ld MB\n", phys_mb, tot);
+              }
+          }
+      }
+#endif
       if (tot < 4000) tot = 4000;
       if (tot > 32000) tot = 32000;
       const char *e = getenv("WZM_MEMAVAIL_MB"); long av = e ? atol(e) : tot - 1000; if (av < 100) av = 100; if (av > tot - 200) av = tot - 200;
@@ -2076,6 +2118,16 @@ static int cdn_fill_fetch(const char *host, const char *path, const char *dest) 
     if (r) WinHttpCloseHandle(r);
     WinHttpCloseHandle(c);
     return res;
+}
+#elif defined(WZM_IOS)
+extern int rt_ios_http_get_file(const char *host, const char *path, const char *dest, int *out_http_code, long long *out_bytes);
+static int cdn_fill_fetch(const char *host, const char *path, const char *dest) {
+    int code = 0; long long got = 0;
+    int r = rt_ios_http_get_file(host, path, dest, &code, &got);
+    if (r == 1) {
+        pthread_mutex_lock(&cdn_fill_mu); cdn_fill_files++; cdn_fill_bytes += got; pthread_mutex_unlock(&cdn_fill_mu);
+    }
+    return r;
 }
 #else
 /* Linux (2026-12-13): the same fetch through the system's curl (else wget), started with posix_spawn. The runtime has no

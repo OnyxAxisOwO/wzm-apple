@@ -9,6 +9,7 @@
 *.o
 *.dis
 *.profraw
+*.profdata
 *.log
 link.rsp
 link.filelist

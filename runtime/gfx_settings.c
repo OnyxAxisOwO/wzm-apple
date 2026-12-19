@@ -41,7 +41,9 @@ extern void rt_mem_numbers(double *priv_mb, double *ws_mb);
 typedef struct { const char *key, *sec, *ini; int kind; double lo, hi; const char *words, *def; int clear; } GfxKey;
 static const GfxKey KEYS[] = {
     /* display */
-#ifdef __APPLE__
+#ifdef WZM_IOS
+    { "render_scale",  "graphics", "render_scale",  0, 0, 100, NULL, "75", 0 },
+#elif defined(__APPLE__)
     { "render_scale",  "graphics", "render_scale",  0, 0, 100, NULL, "100", 0 },
 #else
     { "render_scale",  "graphics", "render_scale",  0, 0, 100, NULL, "0", 0 },
@@ -60,8 +62,13 @@ static const GfxKey KEYS[] = {
 #else
     { "language",      "game",     "language",      2, 0, 0, "auto en zh", "en", 0 },
 #endif
+#ifdef WZM_IOS
+    { "menu_style",    "game",     "menu_style",    2, 0, 0, "pc mobile", "mobile", 0 },
+    { "hud_style",     "game",     "hud_style",     2, 0, 0, "console mobile", "mobile", 0 },
+#else
     { "menu_style",    "game",     "menu_style",    2, 0, 0, "pc mobile", "pc", 0 },
     { "hud_style",     "game",     "hud_style",     2, 0, 0, "console mobile", "console", 0 },   /* in-match HUD: the game's console HUD (wzmGraphics.lua G.hudTick) or the touch HUD */   /* main menu layout: PC-style (wzmGraphics.lua G.pcHub) or the game's mobile hub */
+#endif
     /* the game's own Graphics page (unlocked by wzmGraphics.lua), -1 = the game's own value; re-applied at start-up */
     { "game_visual_quality",  "game_graphics", "visual_quality",  0, -1, 5, NULL, "-1", 0 },
     { "game_shadow_quality",  "game_graphics", "shadow_quality",  0, -1, 2, NULL, "-1", 0 },
@@ -129,7 +136,11 @@ static const GfxKey KEYS[] = {
     /* [side] the side played: 0 SpecGru (allies, team 2), 1 KorTac (axis, team 1); PC main menu SIDE card / X / T (wzmGraphics.lua G.sideSet) */
     { "team_side",            "game",          "team_side",       0, 0, 1, NULL, "0", 0 },
     /* keyboard + mouse / controllers (runtime/shims_window.c reads them live) */
+#ifdef WZM_IOS
+    { "keyboard_mouse",      "input", "keyboard_mouse",      0, 0, 1, NULL, "0", 0 },
+#else
     { "keyboard_mouse",      "input", "keyboard_mouse",      0, 0, 1, NULL, "1", 0 },
+#endif
     { "mouse_aim",           "input", "mouse_aim",           2, 0, 0, "direct stick native", "direct", 0 },
     { "mouse_sensitivity",   "input", "mouse_sensitivity",   1, 0.1, 10, NULL, "1.0", 0 },
     { "mouse_sensitivity_y", "input", "mouse_sensitivity_y", 1, 0.25, 4, NULL, "1.0", 0 },

@@ -296,11 +296,19 @@ void imp_pthread_create(Ctx *c) {
     /* Host stack: recompiled frames are larger than ARM ones, so threads need big stacks. Leave the size unset on
      * Windows/Linux so the thread gets the executable's default (256 MB reservation, committed on demand). On macOS,
      * secondary pthreads default to only 512 KB, so reserve 64 MB (demand-paged) explicitly. */
-#ifdef __APPLE__
+#ifdef WZM_IOS
+    pthread_attr_setstacksize(&at, 8 << 20);
+#elif defined(__APPLE__)
     pthread_attr_setstacksize(&at, 64 << 20);
 #endif
     if (detached) pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED);
     pthread_t t; int r = pthread_create(&t, &at, thread_tramp, ts);
+#ifdef WZM_IOS
+    if (r != 0) {
+        pthread_attr_setstacksize(&at, 4 << 20);
+        r = pthread_create(&t, &at, thread_tramp, ts);
+    }
+#endif
     pthread_attr_destroy(&at);
     if (r == 0) { uint64_t h = 0; memcpy(&h, &t, sizeof t < 8 ? sizeof t : 8); st64(A(0), h); }
     else { free(ts); static int nf = 0; if (nf < 20) { nf++; fprintf(stderr, "[thread] pthread_create failed: error %d (start 0x%llx)\n", r,

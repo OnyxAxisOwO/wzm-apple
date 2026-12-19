@@ -147,6 +147,15 @@ static long long agg_range(const char *host, const char *path, long long from, l
     if (c) WinHttpCloseHandle(c);
     return got;
 }
+#elif defined(WZM_IOS)
+extern long long rt_ios_http_range(const char *host, const char *path, long long from, long long to,
+                                   int (*sink)(void *, const uint8_t *, size_t), void *ud, int *out_http_code);
+static long long agg_range(const char *host, const char *path, long long from, long long to, AggSink sink, void *ud) {
+    int code = 0;
+    long long got = rt_ios_http_range(host, path, from, to, sink, ud, &code);
+    if (got <= 0 && code >= 400) cdn_why_set(host, path, "HTTP", code);
+    return got;
+}
 #else
 static long long agg_range(const char *host, const char *path, long long from, long long to, AggSink sink, void *ud) {
     char exe[512]; int t = cdn_fill_tool(exe, sizeof exe); if (!t) { cdn_why_set(host, path, "neither curl nor wget is installed", 0); return 0; }
