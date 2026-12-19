@@ -10,6 +10,7 @@
 *.dis
 *.profraw
 *.profdata
+*.exe
 *.log
 link.rsp
 link.filelist
