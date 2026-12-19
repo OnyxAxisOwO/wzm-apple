@@ -1177,7 +1177,79 @@ void rt_hitch_frame(void) {
     fflush(stderr);
 }
 #else
-void rt_hitch_frame(void) {}
+static double hs_now(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (double)t.tv_sec + (double)t.tv_nsec * 1e-9;
+}
+static int hitch_thr_ms(void) {
+    static int thr = -1;
+    if (thr < 0) {
+        extern int rt_setting_int(const char *, const char *, int);
+        const char *e = getenv("WZM_HITCH_MS");
+        thr = (e && *e && atoi(e) > 0) ? atoi(e) : rt_setting_int("debug", "hitch_ms", 50);
+        if (thr < 1) thr = 50;
+    }
+    return thr;
+}
+static int hitch_on(void) {
+    static int on = -1;
+    if (on < 0) {
+        extern const char *rt_setting(const char *, const char *, const char *);
+        const char *e = getenv("WZM_HITCH");
+        int v = (e && *e) ? atoi(e) : atoi(rt_setting("debug", "hitch", "0"));
+        on = (v != 0) ? 1 : 0;
+        if (on) {
+            fprintf(stderr, "[hitch] probe on (threshold %d ms, counters only)\n", hitch_thr_ms());
+            fflush(stderr);
+        }
+    }
+    return on;
+}
+void rt_hitch_frame(void) {
+    if (!hitch_on()) return;
+    static double last;
+    static int nh;
+    static long long frames;
+    double now = hs_now(), t0 = last, dt = t0 ? (now - t0) * 1000.0 : 0.0;
+    last = now;
+    frames++;
+    long long wu = __atomic_exchange_n(&rt_hc_wait_us, 0, __ATOMIC_RELAXED),
+              up = __atomic_exchange_n(&rt_hc_uploads, 0, __ATOMIC_RELAXED),
+              au = __atomic_exchange_n(&rt_hc_astc_us, 0, __ATOMIC_RELAXED),
+              sb = __atomic_exchange_n(&rt_hc_submits, 0, __ATOMIC_RELAXED),
+              fo = __atomic_exchange_n(&rt_hc_files, 0, __ATOMIC_RELAXED);
+    {   /* per-minute frame-time distribution & counter summary (counters only, no SuspendThread) */
+        static double m_t0, m_sum, m_wait, m_astc;
+        static long long m_n, m_up, m_sb, m_fo, m_b20, m_b33, m_b50, m_b100;
+        if (!m_t0) m_t0 = now;
+        if (t0) {
+            m_n++; m_sum += dt; m_wait += wu / 1000.0; m_astc += au / 1000.0;
+            m_up += up; m_sb += sb; m_fo += fo;
+            if (dt > 20.0) m_b20++;
+            if (dt > 33.0) m_b33++;
+            if (dt > 50.0) m_b50++;
+            if (dt > 100.0) m_b100++;
+        }
+        extern int rt_setting_int(const char *, const char *, int);
+        int sum_s = rt_setting_int("debug", "hitch_sum", 60);
+        if (sum_s > 0 && now - m_t0 >= (double)sum_s) {
+            double span = now - m_t0;
+            fprintf(stderr, "[hitch] last %d s: %lld frames (%.0f fps, avg %.2f ms), >20 ms %lld, >33 ms %lld, >50 ms %lld, >100 ms %lld | per frame: waitidle %.2f ms, astc %.2f ms, submits %.1f, uploads %.1f, file opens %.2f\n",
+                    sum_s, m_n, span > 0 ? m_n / span : 0.0, m_n ? m_sum / m_n : 0.0, m_b20, m_b33, m_b50, m_b100,
+                    m_n ? m_wait / m_n : 0.0, m_n ? m_astc / m_n : 0.0,
+                    m_n ? (double)m_sb / m_n : 0.0, m_n ? (double)m_up / m_n : 0.0, m_n ? (double)m_fo / m_n : 0.0);
+            fflush(stderr);
+            m_t0 = now; m_sum = m_wait = m_astc = 0.0;
+            m_n = m_up = m_sb = m_fo = m_b20 = m_b33 = m_b50 = m_b100 = 0;
+        }
+    }
+    if (!t0 || dt < (double)hitch_thr_ms() || nh >= 200) return;
+    nh++;
+    fprintf(stderr, "[hitch] H%d frame %lld: %.1f ms | waitidle %.1f ms, uploads %lld, astc %.1f ms, submits %lld, file opens %lld\n",
+            nh, frames, dt, wu / 1000.0, up, au / 1000.0, sb, fo);
+    fflush(stderr);
+}
 #endif
 Ctx *rt_new_thread_ctx(void) {
     Ctx *c = calloc(1, sizeof *c);

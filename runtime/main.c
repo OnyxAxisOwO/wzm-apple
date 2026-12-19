@@ -562,7 +562,7 @@ static void stage4(Ctx *c) {
                       now_s() - t0, fps, avg, mx, tot, cpu, ncores, mem); }
             { extern void rt_net_report(void); rt_net_report(); }
             if ((int)(now_s() - t0 + 0.5) % 30 == 0) { extern void rt_io_report(void); rt_io_report(); extern void rt_sleep_report(void); rt_sleep_report(); extern void rt_vk_report(void); rt_vk_report();
-                extern void rt_pcache_report(char *, size_t); char pc[200]; rt_pcache_report(pc, sizeof pc); fprintf(stderr, "[pcache] %s\n", pc); }
+                extern void rt_pcache_report(char *, size_t); char pc[384]; rt_pcache_report(pc, sizeof pc); fprintf(stderr, "[pcache] %s\n", pc); }
             if ((int)(now_s() - t0 + 0.5) % 60 == 0) { extern void rt_bg_minute(void); rt_bg_minute(); }   /* cache save + PGO flush on their own thread: this loop delivers input
             /* thread dump + 1 s sampling profile (blocks this loop, i.e. input and the looper, for a second): WZM_PROFILE=1 */
             static int prof = -1; if (prof < 0) { const char *e = getenv("WZM_PROFILE"); prof = WZM_DEV && e && *e && strcmp(e, "0"); }
@@ -1319,7 +1319,27 @@ static DWORD WINAPI bg_prof_thread(LPVOID a) { (void)a; rt_dump_threads(); rt_sa
 void rt_bg_minute(void) { if (InterlockedExchange(&bg_busy_min, 1) == 0) { HANDLE t = CreateThread(NULL, 0, bg_minute_thread, NULL, 0, NULL); if (t) CloseHandle(t); else bg_busy_min = 0; } }
 void rt_bg_profile(void) { if (InterlockedExchange(&bg_busy_prof, 1) == 0) { HANDLE t = CreateThread(NULL, 0, bg_prof_thread, NULL, 0, NULL); if (t) CloseHandle(t); else bg_busy_prof = 0; } }
 #else
-void rt_bg_minute(void) { extern void rt_pcache_save(void); rt_pcache_save(); }
+static volatile int bg_busy_min;
+static void *bg_minute_thread(void *unused) {
+    (void)unused;
+    extern void rt_pcache_save(void);
+    rt_pcache_save();
+    __atomic_store_n(&bg_busy_min, 0, __ATOMIC_RELEASE);
+    return NULL;
+}
+void rt_bg_minute(void) {
+    if (__atomic_exchange_n(&bg_busy_min, 1, __ATOMIC_ACQ_REL) != 0) return;
+    pthread_t th;
+    pthread_attr_t attr;
+    if (pthread_attr_init(&attr) == 0) {
+        pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+        int rc = pthread_create(&th, &attr, bg_minute_thread, NULL);
+        pthread_attr_destroy(&attr);
+        if (rc != 0) __atomic_store_n(&bg_busy_min, 0, __ATOMIC_RELEASE);
+    } else {
+        __atomic_store_n(&bg_busy_min, 0, __ATOMIC_RELEASE);
+    }
+}
 void rt_bg_profile(void) { rt_dump_threads(); rt_sample_threads(1000); }
 #endif
 /* [device] lines at the top of wzm_log.txt (2026-12-05): what the PC is, so a bug report shows the CPU, GPU, RAM,

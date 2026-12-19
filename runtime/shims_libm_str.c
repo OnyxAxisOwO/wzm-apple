@@ -16,6 +16,7 @@
 #include <sys/mman.h>
 #include <sys/time.h>
 #include <unistd.h>
+#include <sched.h>
 #endif
 
 #define A(i) (c->x[i])
@@ -186,6 +187,7 @@ static void host_sleep_ns(long long ns) {
     if (!SetWaitableTimer(tm, &due, 0, NULL, NULL, FALSE)) { Sleep((DWORD)(ns / 1000000)); return; }
     WaitForSingleObject(tm, INFINITE);
 #else
+    if (ns <= 0) { sched_yield(); return; }
     struct timespec t = { (time_t)(ns / 1000000000), (long)(ns % 1000000000) }; nanosleep(&t, NULL);
 #endif
 }
