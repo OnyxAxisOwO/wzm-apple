@@ -1,0 +1,19 @@
+# Build outputs and caches
+/build/
+/build-*/
+/out/
+/output/
+/work/
+/WZM/
+/tmp/
+*.o
+*.dis
+*.profraw
+*.log
+link.rsp
+link.filelist
+
+# Python and OS metadata
+__pycache__/
+*.py[cod]
+.DS_Store

@@ -93,10 +93,11 @@ def build_id(path):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument('input'); ap.add_argument('--toolchain', required=(os.name == 'nt'), help='llvm-mingw (Windows); Linux uses clang from PATH')
+    ap.add_argument('input'); ap.add_argument('--toolchain', required=(os.name == 'nt'), help='llvm-mingw (Windows); Linux/macOS use clang from PATH')
     ap.add_argument('--out', required=True)
     ap.add_argument('--jobs', type=int, default=os.cpu_count() or 4)
     ap.add_argument('--release', action='store_true', help='release build (no development tools); the launcher uses it')
+    ap.add_argument('--target', choices=('auto', 'windows', 'linux', 'macos'), default='auto', help='target OS (default: auto-detect)')
     a = ap.parse_args()
     work = os.path.join(a.out, 'work'); os.makedirs(work, exist_ok=True)
     log = open(os.path.join(a.out, 'build_log.txt'), 'w', encoding='utf-8')
@@ -143,7 +144,7 @@ def main():
 
     step('2-3/4  translating and compiling (about 5 min + 20-60 min depending on CPU)')
     p = subprocess.Popen([sys.executable, '-u', os.path.join(ROOT, 'build.py'), '--game', so] + (['--toolchain', a.toolchain] if a.toolchain else []) + [
-                          '--out', os.path.join(work, 'build'), '--jobs', str(a.jobs)] + (['--release'] if a.release else [])
+                          '--out', os.path.join(work, 'build'), '--jobs', str(a.jobs), '--target', a.target] + (['--release'] if a.release else [])
                          + sum((['--extra', '%s:%d' % (pth, n)] for pth, n in extras), []),
                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding='utf-8', errors='replace')
     for line in p.stdout: sys.stdout.write(line)
@@ -189,17 +190,23 @@ def main():
     # lib/arm64-v8a/liblab.original.so and, on a device, hands it to the protector's self-image check
     # (libzgslppm opens the APK that backs its own mapping and verifies it). Extract it next to wzm.exe so
     # the runtime can serve it for that open (runtime/shims_io.c, rt_host_path).
+    # For an official (unmodified) Activision package, split_config.arm64_v8a.apk itself IS the original split.
     for pth in apks:
         if os.path.basename(pth) != 'split_config.arm64_v8a.apk': continue
         try:
+            out = os.path.join(dest, 'lab_original_split.apk')
             with zipfile.ZipFile(pth) as zf:
                 ent = 'lib/arm64-v8a/liblab.original.so'
                 if ent in zf.namelist():
-                    out = os.path.join(dest, 'lab_original_split.apk')
                     want = zf.getinfo(ent).file_size
                     if not (os.path.exists(out) and os.path.getsize(out) == want):
                         with zf.open(ent) as src, open(out, 'wb') as dst: shutil.copyfileobj(src, dst, 1 << 22)
                     print('original native split for the protector self-image check: %s (%d bytes)' % (os.path.basename(out), want))
+                else:
+                    want = os.path.getsize(pth)
+                    if not (os.path.exists(out) and os.path.getsize(out) == want):
+                        shutil.copyfile(pth, out)
+                    print('official native split used for the protector self-image check: %s (%d bytes)' % (os.path.basename(out), want))
         except Exception as e:
             print('could not extract the original native split: %s' % e)
     with open(os.path.join(dest, 'apk_paths.txt'), 'w', encoding='utf-8') as f:
@@ -209,10 +216,15 @@ def main():
         with open(os.path.join(dest, 'Start WZM.bat'), 'w') as f:
             f.write('@echo off\r\ncd /d "%~dp0"\r\nwzm.exe libgame.so > wzm_log.txt 2>&1\r\ntype wzm_log.txt\r\npause\r\n')
         start = 'Start WZM.bat'
-    else:   # Linux: a start script with the same environment the launcher sets
+    else:   # Linux/macOS: a start script with the same environment the launcher sets
         sh = os.path.join(dest, 'start-wzm.sh')
+        icd_line = ''
+        if a.target == 'macos' or (a.target == 'auto' and sys.platform == 'darwin'):
+            icd_line = ('if [ -z "${VK_ICD_FILENAMES:-}" ] && [ -f /opt/homebrew/etc/vulkan/icd.d/MoltenVK_icd.json ]; then\n'
+                        '  export VK_ICD_FILENAMES=/opt/homebrew/etc/vulkan/icd.d/MoltenVK_icd.json\nfi\n')
         with open(sh, 'w', newline='\n') as f:
             f.write('#!/bin/sh\n# start-wzm.sh - starts the recompiled game; its log goes to wzm_log.txt\ncd "$(dirname "$0")" || exit 1\n'
+                    + icd_line +
                     'export WZM_RUN_SECONDS=100000000 WZM_ZONE_SURVIVE=1 WZM_NET_BLOCK=codefusion WZM_APP_TASKS=1 WZM_NO_EXIT=1\n'
                     'export WZM_UNKNOWN_CALL=skip WZM_DUMP_INDEX=0 WZM_OFFLINE="${WZM_OFFLINE:-0}" WZM_CONSOLE=0\n'
                     'exec ./wzm libgame.so > wzm_stdout.txt 2> wzm_log.txt\n')

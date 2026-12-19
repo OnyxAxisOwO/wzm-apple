@@ -32,6 +32,8 @@ def main():
                     help='release build: the runtime is compiled with WZM_RELEASE (no development tools; runtime/rt_dev.h)')
     ap.add_argument('--extra', action='append', default=[], metavar='LIB.so:N',
                     help='another AArch64 library of the game, translated as module N (libzgslppm.so:1, libvmpc.so:2)')
+    ap.add_argument('--target', choices=('auto', 'windows', 'linux', 'macos'), default='auto',
+                    help='target OS (default: auto-detect)')
     a = ap.parse_args()
     rel_flags = ['-DWZM_RELEASE'] if a.release else []
     # profile-guided optimisation (PGO). The profile (tools/wzm.profdata) comes from instrumented runs ('gen'); profraw
@@ -46,14 +48,31 @@ def main():
     if pgo == 'gen': rel_flags = rel_flags + ['-DWZM_PGO_GEN']
     print('build mode: %s' % ('release' if a.release else 'development'), flush=True)
 
-    win = platform.system() == 'Windows'
+    sys_name = platform.system()
+    if a.target == 'auto':
+        win = sys_name == 'Windows'
+        mac = sys_name == 'Darwin'
+    else:
+        win = a.target == 'windows'
+        mac = a.target == 'macos'
+    arm64 = platform.machine().lower() in ('arm64', 'aarch64')
     tc = a.toolchain
-    def tool(name):
+    mac_llvm_dirs = ['/opt/homebrew/opt/llvm@22/bin', '/opt/homebrew/opt/llvm/bin',
+                     '/usr/local/opt/llvm@22/bin', '/usr/local/opt/llvm/bin', '/opt/homebrew/bin'] if mac else []
+    def find_tool(name):
         if tc:
             p = os.path.join(tc, 'bin', name + ('.exe' if win else ''))
             if os.path.exists(p): return p
         p = shutil.which(name)
+        if p: return p
+        for d in mac_llvm_dirs:
+            cand = os.path.join(d, name)
+            if os.path.exists(cand): return cand
+        return None
+    def tool(name):
+        p = find_tool(name)
         if not p: sys.exit('cannot find %s (%s)' % (name, 'install llvm-mingw and pass --toolchain' if win else
+                           'install Xcode Command Line Tools and Homebrew llvm (brew install llvm sdl2 molten-vk vulkan-loader)' if mac else
                            'install clang, lld and llvm, e.g. sudo apt install clang lld llvm / sudo dnf install clang lld llvm / sudo pacman -S clang lld llvm'))
         return p
     cc = tool('x86_64-w64-mingw32-clang') if win else tool('clang')
@@ -162,29 +181,39 @@ def main():
     run([sys.executable, os.path.join(HERE, 'tools', 'gen_lab_lua.py')])   # embedded Lua (recomp_lab/*.lua -> runtime/*_lua.h)
     rt = [os.path.join(HERE, 'runtime', f) for f in ('rt.c', 'shims_libc.c', 'shims_core.c', 'shims_pthread.c', 'shims_libm_str.c', 'shims_sys.c', 'shims_proc.c', 'shims_io.c', 'shims_android.c', 'shims_audio.c', 'shims_misc.c', 'shims_vulkan.c', 'shims_window.c', 'inflate.c', 'jni.c', 'jni_table.c', 'lab_offline.c', 'wzmnet.c', 'sl_pool.c', 'console.c', 'settings.c', 'gfx_settings.c', 'astc_decode.cpp', 'bc7_encode.c', 'oldmap_tool.c', 'fsr4.c', os.path.join('fsr', 'fsr_cpu.c'))]
     # switching between development and release builds: the runtime objects are compiled again (generated code is not affected)
-    mode_file = os.path.join(a.out, 'build_mode.txt'); mode = ('release' if a.release else 'dev') + ('+pgogen' if pgo == 'gen' else '') + '+v3rt'
+    mode_file = os.path.join(a.out, 'build_mode.txt'); mode = ('release' if a.release else 'dev') + ('+pgogen' if pgo == 'gen' else '') + ('+arm64rt' if arm64 else '+v3rt')
     if (open(mode_file).read().strip() if os.path.exists(mode_file) else 'dev') != mode:
         for f in rt:
             o = os.path.join(objdir, os.path.basename(f) + '.o')
             if os.path.exists(o): os.remove(o)
         print('build mode changed to %s: runtime objects are rebuilt' % mode, flush=True)
     rt += sorted(glob.glob(os.path.join(HERE, 'runtime', 'astc', 'astcenc_*.cpp')))   # Arm ASTC codec, decompress-only
-    # the game build already requires AVX2/FMA/BMI2 (main() checks), so the ASTC decoder uses the AVX2 paths too
-    cxxflags = ['-w', '-O2', '-std=c++20', '-mavx2', '-mfma', '-mbmi', '-mbmi2', '-mpopcnt', '-mf16c', '-DASTCENC_DECOMPRESS_ONLY', '-DASTCENC_SSE=41', '-DASTCENC_AVX=2',
-                '-DASTCENC_POPCNT=1', '-DASTCENC_F16C=1', '-DASTCENC_NEON=0', '-I', os.path.join(HERE, 'runtime')]
+    if arm64:
+        cxxflags = ['-w', '-O2', '-std=c++20', '-DASTCENC_DECOMPRESS_ONLY', '-DASTCENC_SSE=0', '-DASTCENC_AVX=0',
+                    '-DASTCENC_POPCNT=0', '-DASTCENC_F16C=0', '-DASTCENC_NEON=1', '-DASTCENC_SVE=0',
+                    '-I', os.path.join(HERE, 'runtime')] + (['-mcpu=apple-m1'] if mac else [])
+    else:
+        # the game build already requires AVX2/FMA/BMI2 (main() checks), so the ASTC decoder uses the AVX2 paths too
+        cxxflags = ['-w', '-O2', '-std=c++20', '-mavx2', '-mfma', '-mbmi', '-mbmi2', '-mpopcnt', '-mf16c', '-DASTCENC_DECOMPRESS_ONLY', '-DASTCENC_SSE=41', '-DASTCENC_AVX=2',
+                    '-DASTCENC_POPCNT=1', '-DASTCENC_F16C=1', '-DASTCENC_NEON=0', '-I', os.path.join(HERE, 'runtime')]
     cflags = ['-w', '-fno-crash-diagnostics', '-ffp-contract=off', '-fno-strict-aliasing', '-fwrapv', '-I', os.path.join(HERE, 'runtime'), '-I', os.path.join(HERE, 'runtime', 'fsr'), '-I', gen]
     if win: cflags += ['-D_WIN32_WINNT=0x0A00']
     sdl_libs = []
-    if not win:   # Linux: window, input, controllers and sound come from SDL2 (runtime/shims_window_sdl.inc, shims_audio.c)
+    if not win:   # Linux/macOS: window, input, controllers and sound come from SDL2 (runtime/shims_window_sdl.inc, shims_audio.c)
         def sdl_cfg(arg):
-            for cmd in (['sdl2-config', arg], ['pkg-config', arg, 'sdl2']):
+            cmds = (['pkg-config', arg, 'sdl2'], ['sdl2-config', arg]) if mac else (['sdl2-config', arg], ['pkg-config', arg, 'sdl2'])
+            for cmd in cmds:
                 try: return subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, check=True).stdout.split()
                 except (OSError, subprocess.CalledProcessError): pass
             return None
         sdl_c, sdl_libs = sdl_cfg('--cflags'), sdl_cfg('--libs')
         if sdl_c is None or sdl_libs is None:
-            sys.exit('cannot find SDL2 (install its development files, e.g. sudo apt install libsdl2-dev / sudo dnf install SDL2-devel / sudo pacman -S sdl2)')
+            sys.exit('cannot find SDL2 (%s)' % ('brew install sdl2' if mac else 'install its development files, e.g. sudo apt install libsdl2-dev / sudo dnf install SDL2-devel / sudo pacman -S sdl2'))
         cflags += sdl_c
+        if mac:
+            for d in ('/opt/homebrew/opt/vulkan-headers/include', '/opt/homebrew/include', '/usr/local/include'):
+                if os.path.isdir(os.path.join(d, 'vulkan')):
+                    cflags += ['-I', d]; break
 
     def oom_victim():
         # Linux: when memory runs out, the kernel should kill this compiler and not the terminal, the desktop or the
@@ -202,7 +231,7 @@ def main():
     def run_limited(cmd, timeout):
         # like subprocess.run, but on timeout kills the whole process tree (clang may run its compiler as a child process)
         p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors='replace',
-                             preexec_fn=None if win else oom_victim)
+                             preexec_fn=None if (win or mac) else oom_victim)
         proc_of[threading.get_ident()] = p.pid
         try:
             out, _ = p.communicate(timeout=timeout)
@@ -289,6 +318,21 @@ def main():
             if head[:4] == b'\x7fELF':                                   # ELF64: section headers end the file
                 shoff, = struct.unpack_from('<Q', head, 0x28); shentsize, shnum = struct.unpack_from('<HH', head, 0x3a)
                 return shoff + shentsize * shnum <= size and shoff > 0
+            if head[:4] == b'\xcf\xfa\xed\xfe':                           # Mach-O 64-bit (macOS arm64 / x86_64)
+                ncmds, sizeofcmds = struct.unpack_from('<II', head, 16)
+                if 32 + sizeofcmds > size or ncmds == 0: return False
+                with open(obj, 'rb') as fh:
+                    fh.seek(32); cmds = fh.read(sizeofcmds)
+                off = 0
+                for _ in range(ncmds):
+                    if off + 8 > len(cmds): return False
+                    cmd, cmdsize = struct.unpack_from('<II', cmds, off)
+                    if cmdsize < 8 or off + cmdsize > len(cmds): return False
+                    if cmd == 0x2 and cmdsize >= 24:                      # LC_SYMTAB: string table is at the end
+                        symoff, nsyms, stroff, strsize = struct.unpack_from('<IIII', cmds, off + 8)
+                        if symoff + nsyms * 16 > size or stroff + strsize > size: return False
+                    off += cmdsize
+                return True
             if head[:4] == b'\x00\x00\xff\xff':                             # COFF big-object header
                 symptr, nsym = struct.unpack_from('<II', head, 48); ssz = 20
             else:                                                           # plain COFF
@@ -340,11 +384,10 @@ def main():
         source_info(src)
         with info_lock: e = src_info.get(os.path.basename(src))
         return bool(e and len(e) > 4 and e[4]) and os.path.getmtime(obj) < rt_h_mtime
-    # generated code is built for x86-64-v3 (AVX2, FMA, BMI, LZCNT: Intel Haswell / AMD Excavator and newer): the
-    # Arm fused multiply-adds become single instructions instead of library calls, clz/popcount/rbit get their own
-    # instructions. main.c checks the CPU at start. The tag below is part of each object's record.
-    GEN_ARCH = ['-march=x86-64-v3']
-    GEN_TAG = 'v3'
+    # generated code is built for x86-64-v3 on x86-64 (AVX2, FMA, BMI, LZCNT) or native ARM64 on Apple Silicon / AArch64.
+    # main.c checks the CPU at start on x86-64. The tag below is part of each object's record.
+    GEN_ARCH = (['-mcpu=apple-m1'] if mac else []) if arm64 else ['-march=x86-64-v3']
+    GEN_TAG = 'arm64' if arm64 else 'v3'
     if pgo != 'gen':                                   # merge the counts of instrumented runs into the profile
         game_dirs = sorted({os.path.abspath(d_) for d_ in (os.path.join(a.out, 'WZM'), os.path.join(HERE, 'output', 'WZM'),
                             os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(a.out))), 'WZM')) if os.path.isdir(d_)})
@@ -359,12 +402,12 @@ def main():
                 used = os.path.join(os.path.dirname(r_), 'pgo_merged'); os.makedirs(used, exist_ok=True)
                 os.replace(r_, os.path.join(used, os.path.basename(r_)))
     if pgo == 'gen':
-        GEN_ARCH = GEN_ARCH + ['-fprofile-instr-generate']; GEN_TAG = 'v3,pgogen'
+        GEN_ARCH = GEN_ARCH + ['-fprofile-instr-generate']; GEN_TAG = GEN_TAG + ',pgogen'
         print('PGO: instrumented build (counts go to wzm-pgo-*.profraw while the game runs)', flush=True)
     if pgo == 'use' and os.path.exists(profdata) and not win:
-        # Linux: the profile was written by the Windows toolchain's clang; an older system clang cannot read a newer
+        # Linux/macOS: the profile was written by the Windows toolchain's clang; an older system clang cannot read a newer
         # profile format (every compile would fail), so check it with this clang's llvm-profdata first
-        pd = shutil.which('llvm-profdata')
+        pd = find_tool('llvm-profdata')
         okp = False
         if pd:
             try: okp = subprocess.run([pd, 'show', profdata], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=120).returncode == 0
@@ -378,20 +421,20 @@ def main():
         h = hashlib.sha1(open(profdata, 'rb').read()).hexdigest()[:10]
         GEN_ARCH = GEN_ARCH + ['-fprofile-instr-use=' + profdata.replace('\\', '/'), '-Wno-profile-instr-out-of-date',
                                '-Wno-profile-instr-unprofiled', '-Wno-profile-instr-missing']
-        GEN_TAG = 'v3,pgo-' + h
+        GEN_TAG = GEN_TAG + ',pgo-' + h
         print('PGO: optimising with the profile tools/wzm.profdata (%s)' % h, flush=True)
     # ThinLTO of the generated code (WZM_LTO=thin, or lto.txt next to build.py containing "thin"): the objects carry LLVM
     # bitcode and the link step optimises across files, so small translated functions can be inlined into callers in
     # other files (the register write-back / reload around such a call then mostly disappears).
     lto = (os.environ.get('WZM_LTO') or (open(os.path.join(HERE, 'lto.txt')).read().strip() if os.path.exists(os.path.join(HERE, 'lto.txt')) else '')).lower()
-    if lto == 'thin' and not win and not shutil.which('ld.lld'):
+    if lto == 'thin' and not win and not mac and not shutil.which('ld.lld'):
         print('ThinLTO needs lld on Linux (not found): building without it', flush=True); lto = ''
     if lto == 'thin':
         GEN_ARCH = GEN_ARCH + ['-flto=thin']; GEN_TAG = GEN_TAG + ',lto'
         print('ThinLTO: generated code is linked with cross-file optimisation', flush=True)
     # the hand-written runtime is built for the same CPU level as the generated code (2026-12-12; it was plain x86-64).
     # Not main.c (linked separately below): it checks the CPU at start and must still run far enough to say so.
-    RT_ARCH = ['-march=x86-64-v3']
+    RT_ARCH = (['-mcpu=apple-m1'] if mac else []) if arm64 else ['-march=x86-64-v3']
     def gen_flags(src):
         return GEN_ARCH if re.match(r'(m\d+_)?rec_', os.path.basename(src)) else rel_flags + RT_ARCH   # runtime sources: release define
     def wanted_opt(src):
@@ -575,6 +618,19 @@ def main():
         def mem_gb():
             ms = MS(); ms.dwLength = ctypes.sizeof(MS); ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(ms))
             return ms.ullTotalPhys / 2**30, ms.ullAvailPhys / 2**30
+    elif mac:
+        def mem_gb():
+            pg = os.sysconf('SC_PAGE_SIZE')
+            tot = pg * os.sysconf('SC_PHYS_PAGES') / 2**30
+            try:
+                out = subprocess.run(['vm_stat'], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=5).stdout
+                av_pages = 0
+                for l in out.splitlines():
+                    if any(l.startswith(k) for k in ('Pages free:', 'Pages inactive:', 'Pages speculative:', 'Pages purgeable:')):
+                        av_pages += int(l.split(':')[1].strip().rstrip('.'))
+                if av_pages > 0: return tot, av_pages * pg / 2**30
+            except Exception: pass
+            return tot, tot / 2
     else:
         def mem_gb():
             # MemAvailable (free + reclaimable cache) is what a new process can really get; SC_AVPHYS_PAGES is only MemFree
@@ -616,7 +672,7 @@ def main():
         print('NOTE: only %.1f of %.0f GB RAM are free: other programs use the rest, so large files compile one at a '
               'time and this step can take hours. Close other programs (browser, Discord, games, launchers): the build '
               'uses the memory as soon as it is free.' % (free_gb, ram_gb), flush=True)
-    if not win and ram_gb and ram_gb < 24:
+    if not win and not mac and ram_gb and ram_gb < 24:
         try: swap_gb = int([l for l in open('/proc/meminfo') if l.startswith('SwapTotal:')][0].split()[1]) / 2**20
         except Exception: swap_gb = -1
         if 0 <= swap_gb < 8:
@@ -715,12 +771,35 @@ def main():
 
     main_c = os.path.join(HERE, 'runtime', 'main.c')
     exe = os.path.join(a.out, 'wzm.exe' if win else 'wzm')
-    ldflags = ['-static', '-Wl,--stack,268435456', '-lpthread', '-lws2_32', '-lwinmm', '-lsynchronization', '-luser32', '-lgdi32', '-lbcrypt', '-lwinhttp', '-lpdh', '-lole32', '-liphlpapi'] if win else (['-fuse-ld=lld'] if shutil.which('ld.lld') else []) + ['-lm', '-lpthread', '-ldl'] + sdl_libs
-    rsp = os.path.join(a.out, 'link.rsp')     # response file: the object list is too long for a Windows command line
-    with open(rsp, 'w') as f:
-        for o in objs: f.write('"%s"\n' % o.replace('\\', '/'))
+    if win:
+        ldflags = ['-static', '-Wl,--stack,268435456', '-lpthread', '-lws2_32', '-lwinmm', '-lsynchronization', '-luser32', '-lgdi32', '-lbcrypt', '-lwinhttp', '-lpdh', '-lole32', '-liphlpapi']
+    elif mac:
+        ldflags = ['-Wl,-stack_size,0x10000000', '-lm', '-lpthread', '-ldl'] + sdl_libs
+        for rdir in ('/opt/homebrew/lib', '/usr/local/lib'):
+            if os.path.isdir(rdir): ldflags.append('-Wl,-rpath,' + rdir)
+        # Mach-O ld64 requires -U for undefined weak externs (ELF/COFF resolve them to NULL automatically).
+        weak_syms = {'rt_fn_table_m1', 'rt_fn_count_m1', 'rt_imp_table_m1', 'rt_imp_count_m1',
+                     'rt_fn_table_m2', 'rt_fn_count_m2', 'rt_imp_table_m2', 'rt_imp_count_m2'}
+        imp_hdrs = [os.path.join(gen, 'imports.h')] + [os.path.join(a.out, 'gen_m%d' % int(s.rsplit(':', 1)[1]), 'imports.h') for s in a.extra]
+        for ih in imp_hdrs:
+            if os.path.exists(ih):
+                weak_syms.update(re.findall(r'^void (imp_\w+)\(Ctx \*c\) __attribute__\(\(weak\)\);', open(ih).read(), re.M))
+        for sym in sorted(weak_syms):
+            ldflags.append('-Wl,-U,_' + sym)
+    else:
+        ldflags = (['-fuse-ld=lld'] if shutil.which('ld.lld') else []) + ['-lm', '-lpthread', '-ldl'] + sdl_libs
+    if mac:
+        rsp = os.path.join(a.out, 'link.filelist')   # Apple ld64 -filelist avoids ARG_MAX with thousands of objects
+        with open(rsp, 'w') as f:
+            for o in objs: f.write('%s\n' % o)
+        obj_input = ['-Wl,-filelist,' + rsp]
+    else:
+        rsp = os.path.join(a.out, 'link.rsp')        # response file: the object list is too long for a Windows command line
+        with open(rsp, 'w') as f:
+            for o in objs: f.write('"%s"\n' % o.replace('\\', '/'))
+        obj_input = ['@' + rsp]
     lto_link = []
-    link = lambda extra: [cxx, '-O2'] + cflags + rel_flags + (['-fprofile-instr-generate'] if pgo == 'gen' else []) + extra + ['-x', 'c', main_c, '-x', 'none', '@' + rsp, '-o', exe] + ldflags + (['-Wl,-Map=' + exe + '.map'] if win else [])
+    link = lambda extra: [cxx, '-O2'] + cflags + rel_flags + (['-fprofile-instr-generate'] if pgo == 'gen' else []) + extra + ['-x', 'c', main_c, '-x', 'none'] + obj_input + ['-o', exe] + ldflags + (['-Wl,-Map=' + exe + '.map'] if win else [])
     if lto == 'thin':
         # ThinLTO: the linker optimises the generated code, one module per job. With an empty cache (first build, or
         # obj/ moved away) every module is optimised here, and the largest ones need ~10 GB each: 16 jobs ran out of
@@ -729,26 +808,32 @@ def main():
         # of that, then 1. Finished modules stay in the cache, so a retry only redoes the rest. (6 jobs from the start
         # took ~2 h for a cold cache.)
         cache = os.path.join(objdir, 'ltocache'); os.makedirs(cache, exist_ok=True)
-        lto_link = ['-flto=thin', '-march=x86-64-v3', '-Wl,--thinlto-cache-dir=' + cache.replace('\\', '/')]
-        t_l = time.time()
-        try: free_now = mem_gb()[1]
-        except Exception: free_now = 0
-        jc = a.jobs or os.cpu_count() or 4
-        jm = max(1, min(jc, int(free_now / 2.5))) if free_now else jc
-        tries = []
-        for j in (jc, jm, max(1, jm // 3), 1):
-            if j not in tries: tries.append(j)
-        for i, j in enumerate(tries):
-            cmd = link(lto_link + ['-Wl,--thinlto-jobs=%d' % j])
-            print('>', ' '.join(cmd), flush=True)
-            r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors='replace')
-            if r.stdout: print(r.stdout.rstrip()[-20000:], flush=True)
-            if r.returncode == 0: break
-            if i + 1 < len(tries) and is_oom(r):
-                print('ThinLTO link ran out of memory with %d jobs: linking again with %d' % (j, tries[i + 1]), flush=True)
-                continue
-            raise subprocess.CalledProcessError(r.returncode, cmd)
-        print('ThinLTO link took %.0f s (%d jobs)' % (time.time() - t_l, j), flush=True)
+        if mac:
+            lto_link = ['-flto=thin'] + RT_ARCH + ['-Wl,-cache_path_lto,' + cache]
+            t_l = time.time()
+            run(link(lto_link))
+            print('ThinLTO link took %.0f s' % (time.time() - t_l), flush=True)
+        else:
+            lto_link = ['-flto=thin'] + RT_ARCH + ['-Wl,--thinlto-cache-dir=' + cache.replace('\\', '/')]
+            t_l = time.time()
+            try: free_now = mem_gb()[1]
+            except Exception: free_now = 0
+            jc = a.jobs or os.cpu_count() or 4
+            jm = max(1, min(jc, int(free_now / 2.5))) if free_now else jc
+            tries = []
+            for j in (jc, jm, max(1, jm // 3), 1):
+                if j not in tries: tries.append(j)
+            for i, j in enumerate(tries):
+                cmd = link(lto_link + ['-Wl,--thinlto-jobs=%d' % j])
+                print('>', ' '.join(cmd), flush=True)
+                r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors='replace')
+                if r.stdout: print(r.stdout.rstrip()[-20000:], flush=True)
+                if r.returncode == 0: break
+                if i + 1 < len(tries) and is_oom(r):
+                    print('ThinLTO link ran out of memory with %d jobs: linking again with %d' % (j, tries[i + 1]), flush=True)
+                    continue
+                raise subprocess.CalledProcessError(r.returncode, cmd)
+            print('ThinLTO link took %.0f s (%d jobs)' % (time.time() - t_l, j), flush=True)
     else:
         run(link([]))
     # (link: the map is for tools/symbolize.py; the C++ driver links libc++ for the ASTC codec)
