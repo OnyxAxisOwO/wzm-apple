@@ -1,4 +1,12 @@
-# WZM Recomp — static recompilation of Warzone Mobile 3.10 (Lab build) to native PC code
+# WZM-Apple — Warzone Mobile 3.10 Native Port for Apple Silicon (macOS & iOS)
+
+> **🍎 macOS（Apple Silicon）简体中文一键部署与运行教程**：请直接查看 **[README_macOS.md](./README_macOS.md)**，或直接双击 / 运行傻瓜式一键脚本 **[`./mac-setup-and-run.command`](./mac-setup-and-run.command)**！
+>
+> **亮点概览**：macOS ARM64 原生 Metal/MoltenVK 渲染 · 2K/3.2K HiDPI Retina · 自动解锁 120–190 FPS（Metal FIFO 防合成器饿死） · 游戏内零冲突右上角实时 FPS 浮层 · R↔B 偏色 & MoltenVK 缓存投毒彻底修复 · 双层全简体中文化（`WZM_LANG=auto|zh|en`） · 实验性 iOS ARM64 移植（`--target ios`）。
+
+---
+
+## Upstream Technical Overview (WZM Recomp)
 
 Same model as Savage Wind / NX2navi: this project contains **no game code or data**.
 It is a toolkit that turns **your own** `libgame.so` (ARM64 Android) into C source,
