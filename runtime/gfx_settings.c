@@ -16,6 +16,7 @@
 #include <string.h>
 #include <ctype.h>
 #include <time.h>
+#include <pthread.h>
 
 extern const char *rt_setting(const char *sec, const char *key, const char *def);
 extern int rt_setting_int(const char *sec, const char *key, int def);
@@ -31,7 +32,11 @@ extern void rt_overlay_enable(int on);
 typedef struct { const char *key, *sec, *ini; int kind; double lo, hi; const char *words, *def; int clear; } GfxKey;
 static const GfxKey KEYS[] = {
     /* display */
+#ifdef __APPLE__
+    { "render_scale",  "graphics", "render_scale",  0, 0, 100, NULL, "100", 0 },
+#else
     { "render_scale",  "graphics", "render_scale",  0, 0, 100, NULL, "0", 0 },
+#endif
     { "upscaler",      "graphics", "upscaler",      2, 0, 0, "fsr1 linear", "fsr1", 0 },
     { "fsr_sharpness", "graphics", "fsr_sharpness", 1, 0, 2, NULL, "0.25", 0 },
     { "fps_limit",     "graphics", "fps_limit",     0, 0, 1000, NULL, "0", 0 },
@@ -164,10 +169,22 @@ static const GfxKey KEYS[] = {
     { "device_spec",         "game",     "device_spec",         0, -1, 2, NULL, "-1", 0 },
 };
 
-/* ---- render scale: [graphics] render_scale, WZM_RENDER_SCALE wins. 0 = the game's own resolution preset. ---- */
+/* ---- render scale: [graphics] render_scale, WZM_RENDER_SCALE wins. 0 = the game's own resolution preset.
+ * On macOS, default to 100% (native window/drawable resolution) when neither WZM_RENDER_SCALE nor
+ * [graphics] render_scale is explicitly set; explicit 0 still restores the game's mobile preset. ---- */
 int rt_gfx_render_scale(void) {
+#ifdef __APPLE__
+    const int def = 100;
+#else
+    const int def = 0;
+#endif
     const char *e = getenv("WZM_RENDER_SCALE");
-    int pct = e ? atoi(e) : rt_setting_int("graphics", "render_scale", 0);
+    int pct;
+    if (e && *e) pct = atoi(e);
+    else {
+        const char *v = rt_setting("graphics", "render_scale", NULL);
+        pct = (v && *v) ? atoi(v) : def;
+    }
     if (pct < 0) pct = 0; if (pct > 100) pct = 100; if (pct && pct < 25) pct = 25;
     return pct;
 }
@@ -188,7 +205,71 @@ static void request_resize(void) {
  * calls 0x209f6f0 right after (return address 0x1449cec). Every reader goes through that int: the frame limiter
  * (0x1444a90 -> 0x18844f8: wait 1e6/fps us per frame), 0x1444a9c (ms per frame), the present pacing (0x2e153e0).
  * Hooking 0x209f6f0's entry for that one caller lets the engine itself carry our value: we replace the stored int and
- * w19. 0 = keep the game's value; "unlimited" is 1000. */
+ * w19. 0 = keep the game's value; "unlimited" is 1000.
+ * On macOS, unset or "auto" tracks the display refresh rate (rt_window_refresh_hz(), clamped [60, 240], fallback 120);
+ * explicit "0" still restores the game's 30/60 cap; vsync=0 + >=300 fps is safely capped to prevent starving WindowServer. */
+static int gfx_effective_vsync(void) {
+    const char *ve = getenv("WZM_VSYNC");
+    if (ve && *ve) return atoi(ve) != 0 ? 1 : 0;
+    return rt_setting_int("graphics", "vsync", 1) != 0 ? 1 : 0;
+}
+#ifdef __APPLE__
+extern int rt_window_refresh_hz(void);
+static int streq_ci(const char *a, const char *b) {
+    if (!a || !b) return 0;
+    while (*a && *b) {
+        if (tolower((unsigned char)*a) != tolower((unsigned char)*b)) return 0;
+        a++; b++;
+    }
+    return *a == '\0' && *b == '\0';
+}
+static int is_auto_str(const char *s) { return streq_ci(s, "auto"); }
+static volatile int fps_cached = 0;
+static volatile uint64_t fps_key = ~0ull;
+static pthread_mutex_t fps_mu = PTHREAD_MUTEX_INITIALIZER;
+int rt_gfx_fps_limit(void) {
+    int g = rt_settings_gen();
+    int hz = rt_window_refresh_hz();
+    uint64_t key = ((uint64_t)(uint32_t)g << 32) | (uint32_t)hz;
+    if (__atomic_load_n(&fps_key, __ATOMIC_ACQUIRE) == key)
+        return __atomic_load_n(&fps_cached, __ATOMIC_RELAXED);
+    pthread_mutex_lock(&fps_mu);
+    if (__atomic_load_n(&fps_key, __ATOMIC_RELAXED) == key) {
+        int cur = __atomic_load_n(&fps_cached, __ATOMIC_RELAXED);
+        pthread_mutex_unlock(&fps_mu);
+        return cur;
+    }
+    const char *e = getenv("WZM_FPS_LIMIT");
+    const char *src = (e && *e) ? e : rt_setting("graphics", "fps_limit", NULL);
+    int v;
+    if (!src || !*src || is_auto_str(src)) {
+        v = hz > 0 ? hz : 120;
+        if (v < 60) v = 60;
+        if (v > 240) v = 240;
+    } else {
+        v = atoi(src);
+        if (v < 0) v = 0;
+        if (v > 1000) v = 1000;
+        if (v && v < 20) v = 20;
+    }
+    if (gfx_effective_vsync() == 0 && v >= 300) {
+        int cap = hz > 0 ? hz : 240;
+        if (cap < 60) cap = 60;
+        if (cap > 240) cap = 240;
+        static int last_orig = -1, last_cap = -1;
+        if (v != last_orig || cap != last_cap) {
+            fprintf(stderr, "[gfx] macOS safety cap: vsync=0 with fps_limit=%d clamped to %d fps (avoids WindowServer starvation)\n", v, cap);
+            fflush(stderr);
+            last_orig = v; last_cap = cap;
+        }
+        v = cap;
+    }
+    __atomic_store_n(&fps_cached, v, __ATOMIC_RELAXED);
+    __atomic_store_n(&fps_key, key, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&fps_mu);
+    return v;
+}
+#else
 static int fps_cached = -1, fps_gen = -1;
 int rt_gfx_fps_limit(void) {
     int g = rt_settings_gen();
@@ -200,6 +281,7 @@ int rt_gfx_fps_limit(void) {
     }
     return fps_cached;
 }
+#endif
 int rt_gfx_fps_hook(Ctx *c) {   /* entry of 0x209f6f0 */
     if (c->x[30] != IMG(0x1449cec)) return 0;
     int v = rt_gfx_fps_limit();
@@ -317,15 +399,21 @@ volatile int rt_gfx_toggle_request;
  * present directly, as the game itself does when Swappy is off (0x2e153a4: the vkQueuePresentKHR pointer at
  * img+0xdd61460); the engine's own frame limiter (fed by fps_limit above) and the present mode do the pacing.
  * WZM_SWAPPY=1 keeps Swappy always. */
-static int sw_gen = -1, sw_bypass;
+static int sw_gen = -1, sw_fps = -1, sw_bypass;
 int rt_gfx_swappy_hook(Ctx *c) {   /* entry of 0x489594c */
     int g = rt_settings_gen();
-    if (g != sw_gen) {
+    int fps = rt_gfx_fps_limit();
+    if (g != sw_gen || fps != sw_fps) {
         const char *e = getenv("WZM_SWAPPY");
-        int vs = rt_setting_int("graphics", "vsync", 1), keep = e ? !strcmp(e, "1") : rt_setting_int("graphics", "frame_pacing", 0) == 1;
-        sw_bypass = !keep && (rt_gfx_fps_limit() != 0 || vs == 0);
+        int vs = gfx_effective_vsync();
+        int keep = (e && *e) ? !strcmp(e, "1") : rt_setting_int("graphics", "frame_pacing", 0) == 1;
+        int next = !keep && (fps != 0 || vs == 0);
+        if (sw_gen < 0 || next != sw_bypass) {
+            fprintf(stderr, "[gfx] present: %s\n", next ? "direct (Swappy frame pacing bypassed)" : "through Swappy (the game's frame pacing)"); fflush(stderr);
+        }
+        sw_bypass = next;
         sw_gen = g;
-        fprintf(stderr, "[gfx] present: %s\n", sw_bypass ? "direct (Swappy frame pacing bypassed)" : "through Swappy (the game's frame pacing)"); fflush(stderr);
+        sw_fps = fps;
     }
     if (!sw_bypass) return 0;
     uint64_t fn = ld64(IMG(0xdd61460));
