@@ -229,6 +229,7 @@ def main():
                 '#   WZM_OVERLAY=1|0                      in-engine LUI FPS overlay (default 1 on macOS; toggle with Shift+F12)\n'
                 '#   WZM_OVERLAY_MODE=1|2|fps|full        1/fps = compact top-right FPS, 2/full = full stats + frame-time graph\n'
                 '#   WZM_OVERLAY_POS=0|1|2|3|tl|tr|bl|br  corner placement (default 1 / tr = top-right on macOS)\n'
+                '#   WZM_LANG=auto|zh|en                  UI/game language (default auto on macOS; zh = Simplified Chinese, en = English)\n'
                 'if [ -z "${VK_ICD_FILENAMES:-}" ] && [ -f /opt/homebrew/etc/vulkan/icd.d/MoltenVK_icd.json ]; then\n'
                 '  export VK_ICD_FILENAMES=/opt/homebrew/etc/vulkan/icd.d/MoltenVK_icd.json\nfi\n')
         with open(sh, 'w', newline='\n') as f:

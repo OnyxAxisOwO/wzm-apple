@@ -354,8 +354,19 @@ static int java_answer(Ctx *c, JObj *obj, JObj *m) {
     else if (!strcmp(n, "getAppVersion") && !strcmp(sig, "()Ljava/lang/String;")) str = "3.10.0.19854920";   /* versionName in base.apk */
     else if (!strcmp(n, "getAppVersionCode") && !strcmp(sig, "()I")) { have_j = 1; jv = 1797; }           /* versionCode */
     else if (!strcmp(n, "getNetworkType") && !strcmp(sig, "()Ljava/lang/String;")) str = "WIFI";
-    else if (!strcmp(n, "getSystemLocale") && !strcmp(sig, "()Ljava/lang/String;")) str = "en_US";
-    else if (!strcmp(n, "getSystemRegion") && !strcmp(sig, "()Ljava/lang/String;")) str = "US";
+    else if (!strcmp(n, "getSystemLocale") && !strcmp(sig, "()Ljava/lang/String;")) {
+        extern const char *rt_native_lang(void);
+        /* libgame.so @ 0x28563fc splits getSystemLocale() on '_' -> "zh", then twice on '#' to grab the script
+         * ("Hans") and appends it with strcat(buf, script) onto "zh_\0". With Android's 2-letter "CN"
+         * ("zh_CN_#Hans"), dst (buf+3..buf+7) overlaps src (buf+7..buf+11) by 1 byte, triggering macOS
+         * libsystem_c __strcat_chk overlap SIGTRAP. "zh_Hans_#Hans" keeps dst (buf+3..buf+7) disjoint from
+         * src (buf+9..buf+13) and still parses to exact "zh_Hans" -> language 14 (simplified_chinese / sch). */
+        str = !strcmp(rt_native_lang(), "zh") ? "zh_Hans_#Hans" : "en_US";
+    }
+    else if (!strcmp(n, "getSystemRegion") && !strcmp(sig, "()Ljava/lang/String;")) {
+        extern const char *rt_native_lang(void);
+        str = !strcmp(rt_native_lang(), "zh") ? "CN" : "US";
+    }
     else if (!strcmp(n, "getApiLevel") && !strcmp(sig, "()I")) { have_j = 1; jv = 34; }
     else if (!strcmp(n, "getDiskAvailableMemory") && !strcmp(sig, "()J")) { have_j = 1; jv = 100ull << 30; }   /* bytes */
     else if (!strcmp(n, "getDiskTotalMemory") && !strcmp(sig, "()J")) { have_j = 1; jv = 256ull << 30; }

@@ -1,6 +1,7 @@
 """Regenerate the embedded Lua headers (bytes + terminating NUL):
    recomp_lab/defaultLua.lua  -> runtime/lab_default_lua.h  (lab_default_lua, the Lab mod's offline driver)
    recomp_lab/wzmGraphics.lua -> runtime/wzm_gfx_lua.h      (wzm_gfx_lua, the ADVANCED GRAPHICS menu)
+   recomp_lab/wzmLocaleZh.lua -> runtime/wzm_locale_lua.h   (wzm_locale_zh_lua, Simplified Chinese UI dictionary)
    recomp_lab/wzmSurvival.lua + wzmShop.lua -> runtime/wzm_surv_lua.h (wzm_surv_lua, wzm_shop_lua; Survival mode, [survival];
    a missing file gives an empty string, which lab_offline.c skips)"""
 import os
@@ -25,4 +26,5 @@ def gen(src_name, hdr_name, var, extra=None):
     print('%s: %d bytes%s' % (hdr_name, len(src), '' if old != out else ' (unchanged)'))
 gen('defaultLua.lua', 'lab_default_lua.h', 'lab_default_lua')
 gen('wzmGraphics.lua', 'wzm_gfx_lua.h', 'wzm_gfx_lua')
+gen('wzmLocaleZh.lua', 'wzm_locale_lua.h', 'wzm_locale_zh_lua', extra=[])
 gen('wzmSurvival.lua', 'wzm_surv_lua.h', 'wzm_surv_lua', extra=[('wzmShop.lua', 'wzm_shop_lua')])   # [survival]

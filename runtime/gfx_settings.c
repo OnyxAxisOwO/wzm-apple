@@ -25,6 +25,7 @@ extern int rt_setting_set(const char *sec, const char *key, const char *val);
 extern int rt_settings_save(void);
 extern int rt_settings_gen(void);
 extern void rt_overlay_enable(int on);
+extern const char *rt_game_lang(void);
 #ifdef __APPLE__
 extern int rt_overlay_enabled(void);
 extern void rt_vk_frame_stats2(double *fps, double *avg, double *mx);
@@ -54,6 +55,11 @@ static const GfxKey KEYS[] = {
     { "frame_pacing",  "graphics", "frame_pacing",  0, 0, 1, NULL, "0", 0 },
     { "overlay",       "overlay",  "enabled",       0, 0, 1, NULL, "1", 0 },
     { "skip_game_graphics", "game", "skip_game_graphics", 0, 0, 1, NULL, "1", 0 },   /* Graphics in the game's settings opens ADVANCED GRAPHICS directly */
+#ifdef __APPLE__
+    { "language",      "game",     "language",      2, 0, 0, "auto en zh", "auto", 0 },
+#else
+    { "language",      "game",     "language",      2, 0, 0, "auto en zh", "en", 0 },
+#endif
     { "menu_style",    "game",     "menu_style",    2, 0, 0, "pc mobile", "pc", 0 },
     { "hud_style",     "game",     "hud_style",     2, 0, 0, "console mobile", "console", 0 },   /* in-match HUD: the game's console HUD (wzmGraphics.lua G.hudTick) or the touch HUD */   /* main menu layout: PC-style (wzmGraphics.lua G.pcHub) or the game's mobile hub */
     /* the game's own Graphics page (unlocked by wzmGraphics.lua), -1 = the game's own value; re-applied at start-up */
@@ -507,6 +513,7 @@ int rt_gfx_cfg_lua(char *buf, size_t n) {
                             o += snprintf(buf + o, n - o, "%s=\"%s\",", k->key, w); }
         else o += snprintf(buf + o, n - o, "%s=%g,", k->key, atof(v));
     }
+    { const char *lg = rt_game_lang(); if (o < (int)n - 24) o += snprintf(buf + o, n - o, "lang=\"%s\",", (lg && !strcmp(lg, "zh")) ? "zh" : "en"); }
     { extern int rt_kbm_cfg_lua(char *, size_t); if (o < (int)n - 16) o += rt_kbm_cfg_lua(buf + o, n - o); }
     if (o < (int)n - 48) o += snprintf(buf + o, n - o, "tier_base=%d,tier=%d,", rt_tier_base, rt_tier);
     {   /* [section] a new id each start (the start screen WARZONE / MULTIPLAYER comes once per start; < 10^6: %g keeps it exact) */

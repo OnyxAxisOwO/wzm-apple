@@ -16,6 +16,9 @@
 #include <time.h>
 #include <unistd.h>
 #include <math.h>
+#ifdef __APPLE__
+#include <SDL_locale.h>
+#endif
 
 uint64_t rt_load_image(const char *path, uint64_t *init_array, size_t *init_count, size_t init_max);
 
@@ -225,6 +228,201 @@ void rt_mem_line(char *b, size_t n) {
 #endif
 }
 static double now_s(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec / 1e9; }
+/* ---------------- game / native UI language (zh / en) ---------------- */
+static int rt_lang_is_zh_tag(const char *s) {
+    if (!s || !*s) return 0;
+    unsigned char c0 = (unsigned char)s[0], c1 = (unsigned char)s[1], c2 = (unsigned char)s[2];
+    if (c0 >= 'A' && c0 <= 'Z') c0 = (unsigned char)(c0 + 32);
+    if (c1 >= 'A' && c1 <= 'Z') c1 = (unsigned char)(c1 + 32);
+    if (c2 >= 'A' && c2 <= 'Z') c2 = (unsigned char)(c2 + 32);
+    if (c0 == 'z' && c1 == 'h') return 1;
+    if (c0 == 's' && c1 == 'c' && c2 == 'h') return 1;
+    if (c0 == 'c' && c1 == 'n' && !c2) return 1;
+    return 0;
+}
+static int rt_lang_is_en_tag(const char *s) {
+    if (!s || !*s) return 0;
+    unsigned char c0 = (unsigned char)s[0], c1 = (unsigned char)s[1];
+    if (c0 >= 'A' && c0 <= 'Z') c0 = (unsigned char)(c0 + 32);
+    if (c1 >= 'A' && c1 <= 'Z') c1 = (unsigned char)(c1 + 32);
+    return c0 == 'e' && c1 == 'n';
+}
+static int rt_os_prefers_zh(void) {
+    static int cached = -1;
+    int v = __atomic_load_n(&cached, __ATOMIC_ACQUIRE);
+    if (v >= 0) return v;
+    int zh = 0;
+    const char *envs[3] = { getenv("LC_ALL"), getenv("LC_MESSAGES"), getenv("LANG") };
+    for (int i = 0; i < 3; i++) {
+        if (envs[i] && *envs[i] && rt_lang_is_zh_tag(envs[i])) { zh = 1; break; }
+    }
+#ifdef __APPLE__
+    if (!zh) {
+        SDL_Locale *locs = SDL_GetPreferredLocales();
+        if (locs) {
+            if (locs[0].language && rt_lang_is_zh_tag(locs[0].language)) zh = 1;
+            SDL_free(locs);
+        }
+    }
+#endif
+    __atomic_store_n(&cached, zh, __ATOMIC_RELEASE);
+    return zh;
+}
+static int rt_sch_shard_exists(const char *xh) {
+    extern const char *rt_host_path(const char *, char *, size_t);
+    char d0[1024], d2[1024], p[1200];
+    struct stat st;
+    rt_host_path("/storage/emulated/0/Android/data/" PKG "/files/shard_cache/xxh64", d0, sizeof d0);
+    snprintf(p, sizeof p, "%s/%s", d0, xh);
+    if (stat(p, &st) == 0 && st.st_size > 0) return 1;
+    snprintf(p, sizeof p, "cdn_cache/parts/%s", xh);
+    if (stat(p, &st) == 0 && st.st_size > 0) return 1;
+    rt_host_path("/storage/emulated/0/Android/data/" PKG "/files/shard_cache/xxhdel", d2, sizeof d2);
+    snprintf(p, sizeof p, "%s/%s", d2, xh);
+    if (stat(p, &st) == 0 && st.st_size > 0) return 1;
+    snprintf(p, sizeof p, "cdn_cache/prod.cdni.callofduty.com/wzm/shard_cdn/android/%.2s/%s.shard", xh, xh);
+    if (stat(p, &st) == 0 && st.st_size > 0) return 1;
+    return 0;
+}
+static int rt_sch_shards_ready(void) {
+    /* Core Simplified Chinese localized text shards from abb52c86.decoded:
+     * zone/sch_frontend_ui.ff (ed0420aa97bcaea5) and zone/sch_global.ff (f398b1d8829a3451). */
+    return rt_sch_shard_exists("ed0420aa97bcaea5") && rt_sch_shard_exists("f398b1d8829a3451");
+}
+static const char *rt_lang_resolve_raw(const char **mode_out) {
+    extern const char *rt_setting(const char *, const char *, const char *);
+#ifdef __APPLE__
+    const char *def_mode = "auto";
+#else
+    const char *def_mode = "en";
+#endif
+    const char *e = getenv("WZM_LANG");
+    const char *mode = (e && *e) ? e : rt_setting("game", "language", def_mode);
+    if (!mode || !*mode) mode = def_mode;
+    if (mode_out) *mode_out = mode;
+    if (rt_lang_is_zh_tag(mode)) return "zh";
+    if (rt_lang_is_en_tag(mode)) return "en";
+    return rt_os_prefers_zh() ? "zh" : "en";
+}
+static int g_native_lang_zh = -1;          /* -1 = uninit, 0 = en (eng), 1 = zh (sch) */
+static int g_lang_offline_fallback = 0;    /* 1 = forced en because offline & missing sch shards */
+const char *rt_native_lang(void) {
+    int cur = __atomic_load_n(&g_native_lang_zh, __ATOMIC_ACQUIRE);
+    if (cur >= 0) return cur ? "zh" : "en";
+    extern int rt_net_no_internet(void);
+    extern const char *rt_setting(const char *, const char *, const char *);
+    const char *mode = NULL;
+    const char *want = rt_lang_resolve_raw(&mode);
+    int zh = !strcmp(want, "zh");
+    if (zh) {
+        int have_sch = rt_sch_shards_ready();
+        const char *cf_env = getenv("WZM_CDN_FILL");
+        const char *cf_val = (cf_env && *cf_env) ? cf_env : rt_setting("network", "cdn_fill", "1");
+        int no_fetch = rt_net_no_internet() || (cf_val && !strcmp(cf_val, "0"));
+        if (!have_sch && no_fetch) {
+            fprintf(stderr, "[lang] zh requested (mode=%s) while offline/cdn_fill=0, but local sch text shards are missing "
+                            "(run: python3 tools/content_setup.py --game out/WZM --langs eng,sch); falling back to en_US (eng)\n", mode);
+            fflush(stderr);
+            zh = 0;
+            __atomic_store_n(&g_lang_offline_fallback, 1, __ATOMIC_RELEASE);
+        } else {
+            fprintf(stderr, "[lang] system locale -> zh_Hans_#Hans (sch) [mode=%s, local_sch=%s]\n",
+                    mode, have_sch ? "ready" : "cdn-fill");
+            fflush(stderr);
+        }
+    } else {
+        fprintf(stderr, "[lang] system locale -> en_US (eng) [mode=%s]\n", mode);
+        fflush(stderr);
+    }
+    __atomic_store_n(&g_native_lang_zh, zh, __ATOMIC_RELEASE);
+    return zh ? "zh" : "en";
+}
+const char *rt_game_lang(void) {
+    const char *boot = rt_native_lang();
+    if (__atomic_load_n(&g_lang_offline_fallback, __ATOMIC_ACQUIRE)) return boot;
+    return rt_lang_resolve_raw(NULL);
+}
+static uint32_t rt_crc32_ieee(const uint8_t *data, size_t len) {
+    uint32_t crc = 0xffffffffu;
+    for (size_t i = 0; i < len; i++) {
+        crc ^= data[i];
+        for (int b = 0; b < 8; b++)
+            crc = (crc >> 1) ^ (0xedb88320u & (uint32_t)-(int32_t)(crc & 1u));
+    }
+    return ~crc;
+}
+static uint32_t rt_rd_u32_le(const uint8_t *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+static void rt_wr_u32_le(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)(v & 0xffu);
+    p[1] = (uint8_t)((v >> 8) & 0xffu);
+    p[2] = (uint8_t)((v >> 16) & 0xffu);
+    p[3] = (uint8_t)((v >> 24) & 0xffu);
+}
+/* libgame.so @ 0x2856338 (GetCurrentLanguage) reads the persisted language ID from cod22_toc1.dcache
+ * offset +8 (0 = english/eng, 14 = simplified_chinese/sch, 23 = unset) and ONLY queries JNI
+ * MainActivity.getSystemLocale() when that field equals 23. Prior English runs persist 0 there, which
+ * silently locks the engine to eng_* zones even when WZM_LANG / OS locale requests Chinese (and vice
+ * versa when switching back to WZM_LANG=en). Before android_main opens the dcache, verify size/magic/CRC32
+ * of cod22_toc1.dcache and, if its persisted language disagrees with the resolved boot language, reset
+ * offset +8 to 23 (unset) and refresh the IEEE CRC32 at +0 so the engine re-queries getSystemLocale()
+ * cleanly and persists the new language itself. */
+static void rt_sync_dcache_lang(int want_lang_id) {
+    enum { DCACHE_TOC_SIZE = 63296, DCACHE_LANG_UNSET = 23 };
+    const uint32_t DCACHE_MAGIC = 0x22c0000du;
+    extern const char *rt_host_path(const char *, char *, size_t);
+    char hp[2048];
+    rt_host_path("/storage/emulated/0/Android/data/" PKG "/files/cod22_toc1.dcache", hp, sizeof hp);
+    struct stat st;
+    if (stat(hp, &st) != 0) return; /* fresh install: engine will create toc1 unset and query getSystemLocale() */
+    if ((size_t)st.st_size != (size_t)DCACHE_TOC_SIZE) {
+        fprintf(stderr, "[lang] cod22_toc1.dcache unexpected size %lld (expected %d): skipping sync\n",
+                (long long)st.st_size, (int)DCACHE_TOC_SIZE);
+        return;
+    }
+    FILE *f = fopen(hp, "r+b");
+    if (!f) {
+        fprintf(stderr, "[lang] cannot open cod22_toc1.dcache for sync: %s\n", hp);
+        return;
+    }
+    uint8_t *buf = (uint8_t *)malloc(DCACHE_TOC_SIZE);
+    if (!buf) { fclose(f); return; }
+    if (fread(buf, 1, DCACHE_TOC_SIZE, f) != (size_t)DCACHE_TOC_SIZE) {
+        free(buf); fclose(f); return;
+    }
+    uint32_t stored_crc = rt_rd_u32_le(buf + 0);
+    uint32_t magic      = rt_rd_u32_le(buf + 4);
+    uint32_t saved_lang = rt_rd_u32_le(buf + 8);
+    uint32_t calc_crc   = rt_crc32_ieee(buf + 4, DCACHE_TOC_SIZE - 4);
+    if (magic != DCACHE_MAGIC || calc_crc != stored_crc) {
+        fprintf(stderr, "[lang] cod22_toc1.dcache header/CRC mismatch (magic=0x%08x crc=0x%08x vs 0x%08x): skipping sync\n",
+                magic, stored_crc, calc_crc);
+        free(buf); fclose(f); return;
+    }
+    if (saved_lang == (uint32_t)want_lang_id) {
+        fprintf(stderr, "[lang] cod22_toc1.dcache already matches native lang %u (%s)\n",
+                saved_lang, want_lang_id == 14 ? "sch" : "eng");
+        free(buf); fclose(f); return;
+    }
+    if (saved_lang == (uint32_t)DCACHE_LANG_UNSET) {
+        fprintf(stderr, "[lang] cod22_toc1.dcache language is unset (23); engine will query getSystemLocale() for %s (%d)\n",
+                want_lang_id == 14 ? "sch" : "eng", want_lang_id);
+        free(buf); fclose(f); return;
+    }
+    rt_wr_u32_le(buf + 8, (uint32_t)DCACHE_LANG_UNSET);
+    uint32_t new_crc = rt_crc32_ieee(buf + 4, DCACHE_TOC_SIZE - 4);
+    rt_wr_u32_le(buf + 0, new_crc);
+    if (fseek(f, 0, SEEK_SET) == 0 && fwrite(buf, 1, DCACHE_TOC_SIZE, f) == (size_t)DCACHE_TOC_SIZE && fflush(f) == 0) {
+        fprintf(stderr, "[lang] reset cod22_toc1.dcache language %u -> 23 (unset, crc 0x%08x -> 0x%08x) so engine applies %s (%d)\n",
+                saved_lang, stored_crc, new_crc, want_lang_id == 14 ? "sch" : "eng", want_lang_id);
+    } else {
+        fprintf(stderr, "[lang] warning: failed to update cod22_toc1.dcache\n");
+    }
+    fflush(stderr);
+    free(buf);
+    fclose(f);
+}
 static void pump(Ctx *c, int ms) {
     double end = now_s() + ms / 1000.0;
     do { rt_looper_pump(c, 10); } while (now_s() < end);
@@ -240,8 +438,10 @@ static void stage4(Ctx *c) {
     /* MainActivity.onCreate, before super.onCreate */
     call_native(c, MA, "initializeJni", 0, NULL, NULL);
     call_native(c, MA, "nativeInitEventDispatcher", 0, NULL, NULL);
-    { uint64_t a = rt_jni_new_string("en"); call_native(c, MA, "nativeSetSystemLanguage", 1, &a, NULL); }
-    { uint64_t a = rt_jni_new_string("US"); call_native(c, MA, "nativeSetSystemCountry", 1, &a, NULL); }
+    { int zh = !strcmp(rt_native_lang(), "zh");
+      rt_sync_dcache_lang(zh ? 14 : 0);
+      uint64_t a = rt_jni_new_string(zh ? "zh" : "en"); call_native(c, MA, "nativeSetSystemLanguage", 1, &a, NULL);
+      uint64_t b = rt_jni_new_string(zh ? "CN" : "US"); call_native(c, MA, "nativeSetSystemCountry", 1, &b, NULL); }
     /* GameActivity.onCreate -> initializeNativeCode(internalDataDir, obbDir, externalDataDir, assetMgr, savedState, config) */
     uint64_t args[6] = {
         rt_jni_new_string("/data/user/0/" PKG "/files"),

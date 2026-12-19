@@ -361,8 +361,20 @@ void imp_AAssetDir_close(Ctx *c) { free(P(0)); }
 void imp_AConfiguration_new(Ctx *c) { PTR(calloc(1, 64)); }
 void imp_AConfiguration_delete(Ctx *c) { free(P(0)); }
 void imp_AConfiguration_fromAssetManager(Ctx *c) { (void)c; }
-void imp_AConfiguration_getLanguage(Ctx *c) { if (A(1)) { st8(A(1), 'e'); st8(A(1) + 1, 'n'); } }
-void imp_AConfiguration_getCountry(Ctx *c) { if (A(1)) { st8(A(1), 'U'); st8(A(1) + 1, 'S'); } }
+void imp_AConfiguration_getLanguage(Ctx *c) {
+    if (A(1)) {
+        extern const char *rt_native_lang(void);
+        int zh = !strcmp(rt_native_lang(), "zh");
+        st8(A(1), zh ? 'z' : 'e'); st8(A(1) + 1, zh ? 'h' : 'n');
+    }
+}
+void imp_AConfiguration_getCountry(Ctx *c) {
+    if (A(1)) {
+        extern const char *rt_native_lang(void);
+        int zh = !strcmp(rt_native_lang(), "zh");
+        st8(A(1), zh ? 'C' : 'U'); st8(A(1) + 1, zh ? 'N' : 'S');
+    }
+}
 
 /* =====================================================================================
  * ANativeWindow - a stand-in until the Win32 window exists

@@ -4,7 +4,7 @@
 -- the "set:key=value" lines this returns (one per change; "log:..." lines are only logged).
 local G=rawget(_G,'ProjectWZMGfx')
 if not G or G.v~=2 then
- G={v=2,pending={},cfg={},log={}}
+ G={v=2,pending={},cfg=type(WZM_CFG)=='table' and WZM_CFG or {},log={}}
  rawset(_G,'ProjectWZMGfx',G)
  local function onoff(restart) return {{1,'ON'},{0,'OFF'}} end
  local R='AFTER RESTART'
@@ -17,6 +17,7 @@ if not G or G.v~=2 then
    {key='vsync',label='V-SYNC',note=R,opts={{1,'ON'},{0,'OFF'}}},
    {key='frame_pacing',label='FRAME PACING',opts={{0,'DIRECT WHEN LIMITED'},{1,'ALWAYS THE GAME\'S'}}},
    {key='overlay',label='PERFORMANCE OVERLAY',opts=onoff()},
+   {key='language',label='LANGUAGE',opts={{'auto','AUTO'},{'en','ENGLISH'},{'zh','SIMPLIFIED CHINESE'}}},
    {key='menu_style',label='MAIN MENU STYLE',note=R,opts={{'pc','PC'},{'mobile','MOBILE (GAME)'}}},
    {key='menu_bg',label='MAIN MENU BACKGROUND',opts={{0,'3D SCENE'},{1,'PICTURE'}}},
    {key='hud_style',label='IN-MATCH HUD',opts={{'console','CONSOLE (MW2)'},{'mobile','MOBILE (TOUCH)'}}},
@@ -99,7 +100,7 @@ if not G or G.v~=2 then
   -- MOUSE / KEYS: keyboard + mouse in a match (wzm_android.js [kbm], 2026-12-13); the mouse always aims 1:1 there, the
   -- controller rows of the PC MOUSE tab are elsewhere (CONTROLLER IN GAME MENUS on DISPLAY) or PC only (Switch Pro)
   local dropTab={FIXES=true,EXPERIMENTAL=true}
-  local dropRow={upscaler=true,fsr_sharpness=true,vsync=true,frame_pacing=true,overlay=true,anisotropy=true,menu_bg=true,
+  local dropRow={upscaler=true,fsr_sharpness=true,vsync=true,frame_pacing=true,overlay=true,anisotropy=true,menu_bg=true,language=true,
    mouse_aim=true,mouse_smoothing=true,switch_layout=true,pad_pointer=true}
   local tabs={}
   for _,t in ipairs(G.tabs) do
@@ -154,6 +155,68 @@ if not G or G.v~=2 then
   if type(a)=='number' or type(b)=='number' then return math.abs((tonumber(a) or -1)-(tonumber(b) or -2))<0.001 end
   return tostring(a)==tostring(b)
  end
+ -- [i18n] Render-time localization + UTF-8 safe display width/truncation (dictionary in wzmLocaleZh.lua -> _G.ProjectWZMLocaleZh)
+ local trCache,trCacheN={},0
+ function G.lang() return (type(G.cfg)=='table' and G.cfg.lang=='zh') and 'zh' or 'en' end
+ function G.utf8Cols(s)
+  s=tostring(s or '') local i,n,c=1,#s,0
+  while i<=n do
+   local b=string.byte(s,i)
+   if b<128 then i=i+1;c=c+1
+   elseif b>=240 then i=i+4;c=c+2
+   elseif b>=224 then i=i+3;c=c+2
+   elseif b>=192 then i=i+2;c=c+1
+   else i=i+1 end
+  end
+  return c
+ end
+ function G.utf8Trunc(s,maxCols)
+  s=tostring(s or '') local i,n,c,last=1,#s,0,0
+  while i<=n do
+   local b=string.byte(s,i) local step,w=1,1
+   if b<128 then step,w=1,1
+   elseif b>=240 then step,w=4,2
+   elseif b>=224 then step,w=3,2
+   elseif b>=192 then step,w=2,1
+   else step,w=1,0 end
+   if i+step-1>n then break end
+   if c+w>maxCols then break end
+   c=c+w;last=i+step-1;i=i+step
+  end
+  return s:sub(1,last)
+ end
+ function G.tr(s)
+  if type(s)~='string' or s=='' or G.lang()~='zh' then return s end
+  local loc=rawget(_G,'ProjectWZMLocaleZh') if type(loc)~='table' then return s end
+  local hit=trCache[s] if hit~=nil then return hit end
+  local out=loc.exact and loc.exact[s]
+  if not out and loc.patterns then
+   for _,p in ipairs(loc.patterns) do
+    local a,b,c,d=s:match(p[1])
+    if a~=nil then local r=p[2](G.tr,a,b,c,d) if type(r)=='string' then out=r break end end
+   end
+  end
+  if not out then
+   for _,sep in ipairs({'   |   ','  |  '}) do
+    if s:find(sep,1,true) then
+     local parts,chg,pos={},false,1
+     while true do
+      local i,j=s:find(sep,pos,true)
+      local seg=i and s:sub(pos,i-1) or s:sub(pos)
+      local ts=G.tr(seg) if ts~=seg then chg=true end
+      parts[#parts+1]=ts
+      if not i then break end
+      pos=j+1
+     end
+     if chg then out=table.concat(parts,sep) break end
+    end
+   end
+  end
+  out=out or s
+  if trCacheN>=2048 then trCache,trCacheN={},0 end
+  trCache[s]=out;trCacheN=trCacheN+1
+  return out
+ end
  local function font() return FONTS.GetFont(FONTS.PrimaryBold.File) end
  local function rect(parent,x,y,w,h,color,alpha)
   local e=LUI.UIImage.new();e:SetAnchorsAndPosition(0.5,0.5,0.5,0.5,x*_1080p,(x+w)*_1080p,y*_1080p,(y+h)*_1080p)
@@ -162,7 +225,7 @@ if not G or G.v~=2 then
  local function text(parent,value,x,y,w,h,size,left)
   local e=LUI.UIText.new();e:SetAnchorsAndPosition(0.5,0.5,0.5,0.5,x*_1080p,(x+w)*_1080p,y*_1080p,(y+h)*_1080p)
   e:SetFont(font());e:SetFontSize(size*_1080p)
-  e:SetAlignment(left and LUI.Alignment.Left or LUI.Alignment.Center);e:setText(value);parent:addElement(e);return e
+  e:SetAlignment(left and LUI.Alignment.Left or LUI.Alignment.Center);e:setText(G.tr(value));parent:addElement(e);return e
  end
  -- Controller navigation without a pointer (our own screens): every button / hit area registers its rectangle with
  -- the screen root it was added to; the native side sends d-pad / stick / A / B / LB / RB / Start / Y presses while
@@ -648,7 +711,7 @@ if not G or G.v~=2 then
   -- the PC pages' black / yellow style: chosen = yellow with dark text, else dark grey with white text
   local fill=LUI.UIImage.new();fill:SetAnchorsAndPosition(0,0,0,0,0,0,0,0);fill:SetRGBFromInt(selected and 15000660 or 1579290);e:addElement(fill)
   local t=LUI.UIText.new();t:SetAnchorsAndPosition(0,0,0.5,0.5,0,0,-(size/2)*_1080p,(size/2)*_1080p)
-  t:SetFont(font());t:SetFontSize(size*_1080p);t:SetAlignment(LUI.Alignment.Center);t:setText(value);if selected then t:SetRGBFromInt(723466) end;e:addElement(t)
+  t:SetFont(font());t:SetFontSize(size*_1080p);t:SetAlignment(LUI.Alignment.Center);t:setText(G.tr(value));if selected then t:SetRGBFromInt(723466) end;e:addElement(t)
   e:registerEventHandler('button_action',function()action();return true end)
   e:registerEventHandler('button_action_disable',function()action();return true end)
   parent:addElement(e);G.navAdd(parent,id,x,y,w,h,action);return e
@@ -744,7 +807,7 @@ if not G or G.v~=2 then
   local e=LUI.UIText.new();e:SetAnchorsAndPosition(0.5,0.5,0.5,0.5,x*_1080p,(x+w)*_1080p,y*_1080p,(y+h)*_1080p)
   e:SetFont(font());e:SetFontSize(size*_1080p)
   e:SetAlignment(align=='c' and LUI.Alignment.Center or align=='r' and LUI.Alignment.Right or LUI.Alignment.Left)
-  e:setText(v);if col then e:SetRGBFromInt(col) end;p:addElement(e);return e
+  e:setText(G.tr(v));if col then e:SetRGBFromInt(col) end;p:addElement(e);return e
  end
  -- a touch / click area (a nav item of its own only with nav=true)
  local function area(p,id,x,y,w,h,action,nav)
@@ -768,6 +831,7 @@ if not G or G.v~=2 then
   frame_gen='A made frame between every two of the game\'s: smoother motion',
   frame_pacing='Who spaces the frames out while a limit is set',
   overlay='FPS, frame time, GPU and CPU over the game (Shift+F12)',
+  language='Custom menus switch live; native game text applies after restart',
   menu_style='PC: our menus for mouse and controller. MOBILE: the game\'s own',
   menu_bg='Behind the main menu: the 3D scene or a picture',
   hud_style='The HUD in matches',
@@ -808,7 +872,7 @@ if not G or G.v~=2 then
  }
  -- section headings: tab -> {first row of the section (key, or kb:<action>), heading[, note]}
  G.HEADS={
-  DISPLAY={{'render_scale','RESOLUTION'},{'fps_limit','FRAME RATE'},{'game_fov','VIEW'},{'menu_style','MENUS AND HUD'},{'menu_style_set','MENUS AND HUD'},{'pad_pointer','CONTROLLER'},{'auto_update','RECOMP MOD'}},
+  DISPLAY={{'render_scale','RESOLUTION'},{'fps_limit','FRAME RATE'},{'game_fov','VIEW'},{'language','MENUS AND HUD'},{'menu_style','MENUS AND HUD'},{'menu_style_set','MENUS AND HUD'},{'pad_pointer','CONTROLLER'},{'auto_update','RECOMP MOD'}},
   GRAPHICS={{'engine_upscaler','UPSCALING'},{'aa_mode','IMAGE'},{'game_visual_quality','DETAIL'},{'shadow_cascades','SHADOWS AND LIGHT'}},
   CONTROLS={{'keyboard_mouse','KEYBOARD AND MOUSE'},{'switch_layout','CONTROLLER'},{'kb:move_forward','KEYS','SET REPLACES, ADD ADDS ONE (UP TO 4), RESET RESTORES THE DEFAULT, ESC CANCELS'}},
   ADVANCED={{'vt_decode','PC PORT FIXES','ON IS RECOMMENDED; TURN ONE OFF ONLY TO TEST'},{'shadow_compare_fix','EXPERIMENTAL','EARLIER TEST SWITCHES; OFF / DEFAULT IS RECOMMENDED'}},
@@ -824,7 +888,7 @@ if not G or G.v~=2 then
   local ups,shp=take(disp,'upscaler'),take(disp,'fsr_sharpness')   -- the window scaling rows go under RESOLUTION
   for i,r in ipairs(disp) do if r.key=='render_scale' then if shp then table.insert(disp,i+1,shp) end if ups then table.insert(disp,i+1,ups) end break end end
   do local fov=take(disp,'game_fov')   -- FIELD OF VIEW under its own heading, before the menus
-   if fov then local at=#disp+1 for i,r in ipairs(disp) do if r.key=='menu_style' or r.key=='menu_style_set' then at=i break end end table.insert(disp,at,fov) end end
+   if fov then local at=#disp+1 for i,r in ipairs(disp) do if r.key=='language' or r.key=='menu_style' or r.key=='menu_style_set' then at=i break end end table.insert(disp,at,fov) end end
   local nt={}
   if by.DISPLAY then nt[#nt+1]={name='DISPLAY',rows=disp} end
   if by.IMAGE or by.DETAIL then nt[#nt+1]={name='GRAPHICS',rows=rows('IMAGE','DETAIL')} end
@@ -865,10 +929,10 @@ if not G or G.v~=2 then
   -- top bar: title, tabs (selected white with a yellow underline), build at the right
   rect(o,-1600,-540,3200,86,BLACK,0.98)
   text(o,G.android and 'SETTINGS' or 'PC SETTINGS',-930,-515,420,36,30,'l',YEL)
-  local tw=0 for _,t in ipairs(G.tabs) do tw=tw+34+#t.name*16 end tw=tw+18*(#G.tabs-1)
+  local tw=0 for _,t in ipairs(G.tabs) do tw=tw+34+G.utf8Cols(G.tr(t.name))*16 end tw=tw+18*(#G.tabs-1)
   local tx=-math.floor(tw/2)   -- tabs centred, as on the main menu's top bar
   for ti,t in ipairs(G.tabs) do
-   local idx=ti local w=34+#t.name*16 local sel=ti==G.tab
+   local idx=ti local w=34+G.utf8Cols(G.tr(t.name))*16 local sel=ti==G.tab
    text(o,t.name,tx,-514,w,34,28,'c',sel and WHITE or GREY)
    if sel then rect(o,tx+10,-462,w-20,5,YEL,1) end
    area(o,'WZMGfxTab'..ti,tx,-536,w,80,function() G.tab=idx;G.gfxTop=1;G.navFocus.gfx='WZMGfxTab'..idx;G.close();G.open(G.parent) end,true)
@@ -905,7 +969,7 @@ if not G or G.v~=2 then
    if l.head and (not L[i+1] or y+h+hgt(L[i+1])>VY1+4) then break end   -- no heading without a row under it
    if l.head then
     text(o,l.head,CX0,y+24,700,38,32,'l',YEL)
-    if l.note then local hx=CX0+#l.head*20+40 text(o,l.note,hx,y+34,CX0+CW-hx,24,18,'l',GREY) end
+    if l.note then local hx=CX0+G.utf8Cols(G.tr(l.head))*20+40 text(o,l.note,hx,y+34,CX0+CW-hx,24,18,'l',GREY) end
    else
     local r=l local rh=RH-8 local id='WZMGfxRow_'..tostring(r.key or r.kb)
     local f=tostring(G.navFocus.gfx or '')
@@ -1677,8 +1741,9 @@ if not G or G.v~=2 then
   for _,r in ipairs(G.RULES) do local v=(G.ruleShown or G.ruleValue)(r)   -- [lobby] a guest: the host's
    if v then parts[#parts+1]=(r.key=='rule_time' and mins(v)) or (r.key=='rule_score' and ('SCORE '..(v==0 and 'NONE' or v))) or (r.key=='rule_health' and (v..' HP')) or (r.fmt and (r.label..' '..r.fmt(v))) or (r.label..' '..v) end end
   if #parts==0 then return 'GAME DEFAULTS' end
-  local s=table.concat(parts,', ');if #s>40 then s=#parts..' CHANGED: '..s end
-  return #s>44 and (s:sub(1,42)..'..') or s
+  local tparts={} for i,p in ipairs(parts) do tparts[i]=G.tr(p) end
+  local s=table.concat(tparts,', ');if G.utf8Cols(s)>40 then s=(G.lang()=='zh' and ('已修改 '..#parts..' 项: ') or (#parts..' CHANGED: '))..s end
+  return G.utf8Cols(s)>44 and (G.utf8Trunc(s,42)..'..') or s
  end
  function G.ruleSet(r,v)
   if type(G.cfg)~='table' then G.cfg={} end
@@ -2065,7 +2130,7 @@ if not G or G.v~=2 then
   if G.pcSideHint then pcall(G.pcSideHint.SetAlpha,G.pcSideHint,wz and 0 or 1) end
   G.pcSideSec=G.section and G.section()
   local pad=type(G.cfg)=='table' and G.cfg.pad_connected
-  if G.pcSideHint then pcall(function() G.pcSideHint:setText(G.android and tonumber(pad)~=1 and 'TAP TO SWITCH' or (G.android and 'X  SWITCH' or 'X / T  SWITCH')) end) end
+  if G.pcSideHint then pcall(function() G.pcSideHint:setText(G.tr(G.android and tonumber(pad)~=1 and 'TAP TO SWITCH' or (G.android and 'X  SWITCH' or 'X / T  SWITCH'))) end) end
   G.pcSideShown=s;G.pcSidePad=pad
  end
  -- ===== [lobby] (2026-12-05) LOBBY: the host's match settings on the guests' menus + a disconnect dialog ===================
@@ -2179,7 +2244,7 @@ if not G or G.v~=2 then
  function G.lobbyHubRefresh()
   local e=G.pcPlayHdr if not e then return end
   local v=G.lobbyView and G.lobbyHostLabel() or (G.section() and G.secName(G.section())) or 'MULTIPLAYER'
-  if v~=G.pcPlayHdrV then G.pcPlayHdrV=v pcall(function() e:setText(v) end) pcall(e.SetRGBFromInt,e,ACCENT) end
+  if v~=G.pcPlayHdrV then G.pcPlayHdrV=v pcall(function() e:setText(G.tr(v)) end) pcall(e.SetRGBFromInt,e,ACCENT) end
  end
  -- we leave on purpose (LEAVE LOBBY, STOP HOSTING, HOST again, joining another game): no dialog, the kept lobby is dropped
  function G.lobbyLeft(why)
@@ -2414,7 +2479,7 @@ if not G or G.v~=2 then
     local err=G.lobbyErr and os.time()-G.lobbyErr.t<180 and G.lobbyErr
     local hn=(prev.host~='' and (' ('..string.upper(prev.host)..')') or '')
     ev={title='DISCONNECTED FROM LOBBY',why=(closed or (role~='guest' and not err and not dropNew)) and ('THE HOST'..hn..' LEFT THE LOBBY') or ('LOST THE CONNECTION TO THE HOST'..hn),
-     sub='YOU ARE PLAYING ON YOUR OWN AGAIN, WITH YOUR OWN MATCH SETTINGS.',detail=err and err.msg~='' and string.upper(err.msg):sub(1,90) or nil,guest=true}
+     sub='YOU ARE PLAYING ON YOUR OWN AGAIN, WITH YOUR OWN MATCH SETTINGS.',detail=err and err.msg~='' and G.utf8Trunc(string.upper(err.msg),90) or nil,guest=true}
    elseif prev.role=='host' then
     local gone={} for nm in pairs(prev.names) do if not names[nm] and not (me and nm==me.name) and not G.lobbyWasKicked(nm) then gone[#gone+1]=string.upper(nm) end end
     table.sort(gone)
@@ -2585,10 +2650,10 @@ if not G or G.v~=2 then
   pcall(el.f.SetRGBFromInt,el.f,fill or ACCENT)
   pcall(el.t.SetRGBFromInt,el.t,bigC or DARK)
   if el.s then
-   pcall(function() el.t:setText(big or 'START MATCH') end)
-   pcall(function() el.s:setText(line or sub or '') end)
+   pcall(function() el.t:setText(G.tr(big or 'START MATCH')) end)
+   pcall(function() el.s:setText(G.tr(line or sub or '')) end)
    pcall(el.s.SetRGBFromInt,el.s,lineC or 4210752)
-  else pcall(function() el.t:setText(big and (big..'   |   '..line) or 'START MATCH') end) end
+  else pcall(function() el.t:setText(G.tr(big and (big..'   |   '..line) or 'START MATCH')) end) end
  end
  function G.scRedraw()
   if G.pcStartEl and G.pcRoot then scDraw(G.pcStartEl,'hub','OFFLINE  |  WITH BOTS') end
@@ -2755,7 +2820,7 @@ if not G or G.v~=2 then
    G.pcTorsoT=(G.pcTorsoT or 0)+1
    if G.pcTorso and G.pcBgA==1 and G.pcTorsoT%5==0 then local m=G.pcTorsoName() if m and m~=G.pcTorsoM then G.pcTorsoM=m;pcall(function() G.pcTorso:setImage(RegisterMaterial(m)) end) end end
    local s1,s2,s3=G.playSummary()
-   for k,v in pairs({map=s1,mode=s2,bots=s3,rules=G.rulesSummary()}) do local t=G.playText[k] if t and G['pcLast_'..k]~=v then G['pcLast_'..k]=v;t:setText(v) end end
+   for k,v in pairs({map=s1,mode=s2,bots=s3,rules=G.rulesSummary()}) do local t=G.playText[k] if t and G['pcLast_'..k]~=v then G['pcLast_'..k]=v;t:setText(G.tr(v)) end end
    local lab=(G.lobbyLab and G.lobbyLab()) or labSel() local ref=lab and lab.selectedMap   -- [lobby] a guest: the host's map
    if ref and ref~=G.pcMapRef and G.pcMapImgHolder then
     G.pcMapRef=ref
@@ -2766,7 +2831,7 @@ if not G or G.v~=2 then
    pcall(G.pcLobbyUpdate)
    if G.lobbyHubRefresh then pcall(G.lobbyHubRefresh) end   -- [lobby]
    do local sl=G.section() and ('WZM  |  '..G.secName(G.section())..'  >') or 'WZM  |  SELECT GAME  >'   -- [section]
-      if G.pcSecText and sl~=G.pcSecLast then G.pcSecLast=sl;pcall(function() G.pcSecText:setText(sl) end) end
+      if G.pcSecText and sl~=G.pcSecLast then G.pcSecLast=sl;pcall(function() G.pcSecText:setText(G.tr(sl)) end) end
       local b=type(G.cfg)=='table' and tonumber(G.cfg.boot_id)
       if b and not G.secAsked and tonumber(G.cfg.lab_section_boot)~=b and not (G.overlay or G.lanOverlay or G.playOverlay or G.opRoot or G.bkRoot or G.laRoot or G.loRoot or G.lnRoot)
          and not (G.lobbyLab and G.lobbyLab()) then G.secAsked=true;G.playOpen(menu,'section') end end
@@ -2794,10 +2859,10 @@ if not G or G.v~=2 then
   hit(o,'WZMPcSection',-930,-536,420,80,function()G.playOpen(menu,'section')end)
   local tabs={{'PLAY',nil},{'WEAPONS',function()G.loWant=true;press(gear)end},{'OPERATORS',function()G.opOpen(menu)end},{'BARRACKS',function()G.bkOpen(menu)end}}
   -- tabs centred on the screen
-  local tw=0 for _,t in ipairs(tabs) do tw=tw+34+#t[1]*16 end tw=tw+18*(#tabs-1)
+  local tw=0 for _,t in ipairs(tabs) do tw=tw+34+G.utf8Cols(G.tr(t[1]))*16 end tw=tw+18*(#tabs-1)
   local x=-math.floor(tw/2)
   for i,t in ipairs(tabs) do
-   local w=34+#t[1]*16
+   local w=34+G.utf8Cols(G.tr(t[1]))*16
    local tx=text(o,t[1],x,-514,w,34,28);colored(tx,i==1 and 16777215 or GREY)
    if i==1 then rect(o,x+10,-462,w-20,5,ACCENT,1) end
    if t[2] then hit(o,'WZMPcTab'..i,x,-536,w,80,t[2]) end
@@ -3025,7 +3090,7 @@ if not G or G.v~=2 then
   local ACC,DRK,PNL,GRY,WHT=15000660,723466,1579290,10066329,16777215
   local function F() return FONTS.GetFont(FONTS.PrimaryBold.File) end
   local function R(p,x,y,w,h,c,a) local e=LUI.UIImage.new();e:SetAnchorsAndPosition(0.5,0.5,0.5,0.5,x*_1080p,(x+w)*_1080p,y*_1080p,(y+h)*_1080p);e:SetRGBFromInt(c);e:SetAlpha(a or 1);p:addElement(e);return e end
-  local function T(p,v,x,y,w,h,s,left,c) local e=LUI.UIText.new();e:SetAnchorsAndPosition(0.5,0.5,0.5,0.5,x*_1080p,(x+w)*_1080p,y*_1080p,(y+h)*_1080p);e:SetFont(F());e:SetFontSize(s*_1080p);e:SetAlignment(left and LUI.Alignment.Left or LUI.Alignment.Center);e:setText(v);if c then e:SetRGBFromInt(c) end;p:addElement(e);return e end
+  local function T(p,v,x,y,w,h,s,left,c) local e=LUI.UIText.new();e:SetAnchorsAndPosition(0.5,0.5,0.5,0.5,x*_1080p,(x+w)*_1080p,y*_1080p,(y+h)*_1080p);e:SetFont(F());e:SetFontSize(s*_1080p);e:SetAlignment(left and LUI.Alignment.Left or LUI.Alignment.Center);e:setText(G.tr(v));if c then e:SetRGBFromInt(c) end;p:addElement(e);return e end
   local function H(p,id,x,y,w,h,act) local e=LUI.UIButton.new();e.id=id;e:SetAnchorsAndPosition(0.5,0.5,0.5,0.5,x*_1080p,(x+w)*_1080p,y*_1080p,(y+h)*_1080p)
    e:registerEventHandler('button_action',function()act();return true end);e:registerEventHandler('button_action_disable',function()act();return true end)
    p:addElement(e);G.navAdd(p,id,x,y,w,h,act);return e end
@@ -3051,7 +3116,7 @@ if not G or G.v~=2 then
    local rok,_,_,RW,RH=pcall(function() return LUI.primaryRoot:getRect() end)
    if ok and rok and x1 and RW and RW>0 then G.pending[#G.pending+1]=string.format('set:pad_touch=tap,%.4f,%.4f',(x1+x2)/2/RW,(y1+y2)/2/RH) end
   end
-  local function setT(e,v) if e and e._wzmT~=v then e._wzmT=v;pcall(function() e:setText(v) end) end end
+  local function setT(e,v) local tv=G.tr(v) if e and e._wzmT~=tv then e._wzmT=tv;pcall(function() e:setText(tv) end) end end
   local function setC(e,c) if e and e._wzmC~=c then e._wzmC=c;pcall(function() e:SetRGBFromInt(c) end) end end
   local function loc(n) local ok,s=pcall(LocalizeString,n) s=ok and tostring(s or '') or '' if s=='' or s:find('xhash',1,true) then return '?' end return s end
   local function IMG(p,x,y,w,h) local e=LUI.UIImage.new();e:SetAnchorsAndPosition(0.5,0.5,0.5,0.5,x*_1080p,(x+w)*_1080p,y*_1080p,(y+h)*_1080p);e:SetAlpha(0);p:addElement(e);return e end
@@ -3106,10 +3171,10 @@ if not G or G.v~=2 then
   local function gsHeader(o,menu,cur)
    R(o,-1200,-540,2400,86,DRK,0.95);R(o,-1200,-456,2400,4,15000660,1)
    T(o,gsTitle(menu),-930,-515,560,36,30,true,ACC)
-   local tw=0 for _,t in ipairs(GSTABS) do tw=tw+34+#t*16 end tw=tw+18*(#GSTABS-1)
+   local tw=0 for _,t in ipairs(GSTABS) do tw=tw+34+G.utf8Cols(G.tr(t))*16 end tw=tw+18*(#GSTABS-1)
    local x=-math.floor(tw/2)
    for i,t in ipairs(GSTABS) do
-    local w=34+#t*16
+    local w=34+G.utf8Cols(G.tr(t))*16
     T(o,t,x,-514,w,34,28,false,i==cur and WHT or GRY)
     if i==cur then R(o,x+10,-462,w-20,5,ACC,1)
     else local n=i H(o,'WZMGsTab'..i,x,-536,w,80,function() G.gsSetTab(({'att','cust','bp'})[n]) end) end
@@ -3345,7 +3410,7 @@ if not G or G.v~=2 then
     for k=1,BROWS do local r=G.bpRows[k] local v=L[st.top+k-1]
      if v then local isEq=(v.id==eq) local foc=(st.top+k-1==st.idx)
       -- long names (EVERY-BUNNY WANTS TO RULE THE WORLD) would wrap into a second line: shortened
-      setT(r.name,#v.name>24 and (v.name:sub(1,22)..'..') or v.name);setI(r.icon,v.img);setT(r.tag,isEq and 'EQUIPPED' or '')
+      setT(r.name,G.utf8Cols(v.name)>24 and (G.utf8Trunc(v.name,22)..'..') or v.name);setI(r.icon,v.img);setT(r.tag,isEq and 'EQUIPPED' or '')
       -- the bar: yellow = equipped, grey = the focused row (shown on the left; a second tap equips it)
       pcall(r.bg.SetAlpha,r.bg,0.92);pcall(r.bar.SetAlpha,r.bar,(isEq or foc) and 1 or 0);setC(r.bar,isEq and ACC or 8421504)
      else setT(r.name,'');setT(r.tag,'');setI(r.icon,nil);pcall(r.bg.SetAlpha,r.bg,0);pcall(r.bar.SetAlpha,r.bar,0) end
@@ -3697,7 +3762,7 @@ if not G or G.v~=2 then
   local function F() return FONTS.GetFont(FONTS.PrimaryBold.File) end
   local function pos(e,x,y,w,h) e:SetAnchorsAndPosition(0.5,0.5,0.5,0.5,x*_1080p,(x+w)*_1080p,y*_1080p,(y+h)*_1080p) end
   local function R(p,x,y,w,h,c,a) local e=LUI.UIImage.new();pos(e,x,y,w,h);e:SetRGBFromInt(c);e:SetAlpha(a or 1);p:addElement(e);return e end
-  local function T(p,v,x,y,w,h,s,left,c) local e=LUI.UIText.new();pos(e,x,y,w,h);e:SetFont(F());e:SetFontSize(s*_1080p);e:SetAlignment(left and LUI.Alignment.Left or LUI.Alignment.Center);e:setText(v or '');if c then e:SetRGBFromInt(c) end;p:addElement(e);return e end
+  local function T(p,v,x,y,w,h,s,left,c) local e=LUI.UIText.new();pos(e,x,y,w,h);e:SetFont(F());e:SetFontSize(s*_1080p);e:SetAlignment(left and LUI.Alignment.Left or LUI.Alignment.Center);e:setText(G.tr(v or ''));if c then e:SetRGBFromInt(c) end;p:addElement(e);return e end
   local function I(p,mat,x,y,w,h)
    local e=LUI.UIImage.new();pos(e,x,y,w,h)
    local ok=type(mat)=='string' and mat~='' and pcall(function() e:setImage(RegisterMaterial(mat)) end)
@@ -3727,7 +3792,7 @@ if not G or G.v~=2 then
   end
   -- Gear Up's own widgets under our LOADOUTS page (also every frame from G.fsKeepHidden: Gear Up adds some later)
   function G.loHideRest(menu) local c=menu:getFirstChild() while c do if c~=G.loRoot and c~=G.pkRoot then hide(c) end c=c:getNextSibling() end end
-  local function setT(e,v) v=v or '' if e and e._wzmT~=v then e._wzmT=v;pcall(function() e:setText(v) end) end end
+  local function setT(e,v) local tv=G.tr(v or '') if e and e._wzmT~=tv then e._wzmT=tv;pcall(function() e:setText(tv) end) end end
   local function setC(e,c) if e and e._wzmC~=c then e._wzmC=c;pcall(function() e:SetRGBFromInt(c) end) end end
   local function setA(e,a) if e and e._wzmA~=a then e._wzmA=a;pcall(function() e:SetAlpha(a) end) end end
   -- a display name: localized when it is a string key, '' when it is a hash
@@ -3743,10 +3808,10 @@ if not G or G.v~=2 then
   local function tabBar(o,cur)
    R(o,-1200,-540,2400,86,DRK,0.95);R(o,-1200,-456,2400,4,15000660,1)
    T(o,'WZM  PC',-930,-515,420,36,30,true,ACC)
-   local tw=0 for _,t in ipairs(PCTABS) do tw=tw+34+#t*16 end tw=tw+18*(#PCTABS-1)
+   local tw=0 for _,t in ipairs(PCTABS) do tw=tw+34+G.utf8Cols(G.tr(t))*16 end tw=tw+18*(#PCTABS-1)
    local x=-math.floor(tw/2)
    for i,t in ipairs(PCTABS) do
-    local w=34+#t*16
+    local w=34+G.utf8Cols(G.tr(t))*16
     T(o,t,x,-514,w,34,28,false,i==cur and WHT or GRY)
     if i==cur then R(o,x+10,-462,w-20,5,ACC,1)
     else local n=i H(o,o,'WZMPcTab'..i,x,-536,w,80,function() G.pcGoTab(n,cur) end) end
@@ -4646,7 +4711,7 @@ if not G or G.v~=2 then
    if sp.tabs then
     local x=-930
     for i,t in ipairs(sp.tabs) do
-     local w=40+#t[2]*15 local sel=(i==st.tab)
+     local w=40+G.utf8Cols(G.tr(t[2]))*15 local sel=(i==st.tab)
      T(o,t[2],x,-372,w,30,22,false,sel and WHT or GRY)
      if sel then R(o,x+10,-338,w-20,4,ACC,1) end
      local ii=i
@@ -5519,7 +5584,7 @@ if not G or G.v~=2 then
   if st=='available' then return 'UPDATE: BUILD '..tostring(c.upd_remote),(tonumber(c.upd_size) or 0)>0 and ('DOWNLOAD SIZE '..lnKB(c.upd_size)) or '','download' end
   if st=='downloading' then return 'DOWNLOADING BUILD '..tostring(c.upd_remote),lnKB(c.upd_got)..((tonumber(c.upd_size) or 0)>0 and (' / '..lnKB(c.upd_size)) or ''),nil end
   if st=='ready' then local r=tonumber(c.upd_restart) or 0 return 'BUILD '..tostring(c.upd_have)..' DOWNLOADED',r>0 and ('THE GAME RESTARTS ITSELF IN '..r..' S.') or 'CLOSE AND REOPEN THE GAME TO USE IT.',nil end
-  if st=='error' then return 'UPDATE CHECK FAILED',string.upper(tostring(c.upd_err or ''):sub(1,70)),'check' end
+  if st=='error' then return 'UPDATE CHECK FAILED',G.utf8Trunc(string.upper(tostring(c.upd_err or '')),70),'check' end
   return 'NOT CHECKED YET','','check'
  end
  local function lnContentState(s)
@@ -6116,6 +6181,17 @@ if not G or G.v~=2 then
    local out={} for _,l in ipairs(G.log) do out[#out+1]=l end for _,l in ipairs(G.pending) do out[#out+1]=l end
    G.log={};G.pending={} return table.concat(out,'\n') end
   if not G.overlay and #G.pending==0 and type(cfg)=='table' then G.cfg=cfg end
+  -- [i18n] Live custom-menu language sync: rebuild open F10 settings and PC hub whenever effective cfg.lang flips
+  if type(cfg)=='table' and type(cfg.lang)=='string' and #G.pending==0 then
+   local prevLang=G.lang()
+   if type(G.cfg)=='table' then G.cfg.lang=cfg.lang end
+   if G.langLast and G.langLast~=cfg.lang then
+    if G.overlay and G.parent then G.close();G.open(G.parent) end
+    if G.pcRoot then pcall(function() G.pcRoot:RemoveFromParent() end);G.pcRoot=nil;G.pcFor=nil;G.pcSecLast=nil;G.pcPlayHdrV=nil;G.pcLast_map=nil;G.pcLast_mode=nil;G.pcLast_bots=nil;G.pcLast_rules=nil end
+   end
+   G.langLast=cfg.lang
+   if prevLang~=cfg.lang and G.pcStartEl then G.pcStartEl.sig=nil end
+  end
   -- Android: MAIN MENU STYLE switched to mobile -> take the PC hub down
   if G.android and type(G.cfg)=='table' then
    local eff=G.cfg.menu_style

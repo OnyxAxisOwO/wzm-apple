@@ -25,6 +25,7 @@
 #include "lab_default_lua.h"
 #include "wzm_gfx_lua.h"
 #include "wzm_surv_lua.h"   /* [survival] wzmSurvival.lua + wzmShop.lua */
+#include "wzm_locale_lua.h" /* [locale] wzmLocaleZh.lua -> _G.ProjectWZMLocaleZh */
 
 /* Diagnostic probe (WZM_LAB_PROBE=1): report which frontend UI globals exist, to see how far init got. */
 static const char lab_probe_lua[] =
@@ -2436,6 +2437,10 @@ static void lab_gfx_tick(Ctx *c, uint64_t L) {
         for (int k = 0; k < 2; k++) if (surv_src[k][0]) {
             char sres[512]; int ss = lab_run_chunk(c, L, surv_src[k], sres, sizeof sres);
             fprintf(stderr, "[surv] %s loaded: %s%s\n", k ? "wzmShop.lua" : "wzmSurvival.lua", ss ? "ERROR " : "", sres); fflush(stderr);
+        }
+        if (wzm_locale_zh_lua[0]) {
+            char lres[512]; int ls = lab_run_chunk(c, L, (const char *)wzm_locale_zh_lua, lres, sizeof lres);
+            fprintf(stderr, "[lang] wzmLocaleZh.lua loaded (%u B): %s%s\n", (unsigned)wzm_locale_zh_lua_len, ls ? "ERROR " : "", lres); fflush(stderr);
         }
         snprintf(src, cap, "local WZM_CFG=%s local WZM_TOGGLE=%d local WZM_PROBE=%d %s", cfg, toggle, probe, (const char *)wzm_gfx_lua);
         st = lab_run_chunk(c, L, src, res, sizeof res);
