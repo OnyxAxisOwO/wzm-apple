@@ -5,6 +5,7 @@
  * threads talk to it with SDL user events (mouse capture changes, pointer warps), which SDL_PushEvent allows.
  * Not on Linux: the telemetry overlay (use MangoHud), the scene / network diagnostics sampler. */
 extern const char *rt_setting(const char *, const char *, const char *);
+extern int rt_setting_int(const char *, const char *, int);
 static SDL_Window *lx_win;
 static Uint32 lx_ev_kbm = (Uint32)-1, lx_ev_warp = (Uint32)-1;
 static volatile unsigned char lx_keys[256];          /* virtual keys held (both the generic and the left / right code) */
@@ -24,6 +25,21 @@ static void lx_scale_mouse(float *x, float *y) {
         *y = *y * (float)cl_h / (float)wh;
     }
 }
+static void lx_unscale_mouse(float *x, float *y) {
+    if (!lx_win) return;
+    int ww = 0, wh = 0; SDL_GetWindowSize(lx_win, &ww, &wh);
+    if (ww > 0 && wh > 0 && (ww != cl_w || wh != cl_h) && cl_w > 0 && cl_h > 0) {
+        *x = *x * (float)ww / (float)cl_w;
+        *y = *y * (float)wh / (float)cl_h;
+    }
+}
+static int lx_query_refresh_hz(int di) {
+    if (di < 0) di = 0;
+    SDL_DisplayMode dm;
+    if (SDL_GetDesktopDisplayMode(di, &dm) == 0 && dm.refresh_rate > 0) return dm.refresh_rate;
+    if (SDL_GetCurrentDisplayMode(di, &dm) == 0 && dm.refresh_rate > 0) return dm.refresh_rate;
+    return 0;
+}
 static int lx_mouse_follow(float *cx, float *cy, float W, float H) {   /* main thread: did the real mouse move? */
 #ifdef __APPLE__
     if (!lx_win || !__atomic_load_n(&lx_mouse_in, __ATOMIC_RELAXED)) return 0;
@@ -39,13 +55,24 @@ static int lx_mouse_follow(float *cx, float *cy, float W, float H) {   /* main t
 }
 static void lx_pointer_to(float cx, float cy) {
     if (!lx_win || lx_ev_warp == (Uint32)-1) return;
-    static int sx = -1, sy = -1; int x = (int)cx, y = (int)cy;
+    static int sx = -1, sy = -1; int x = (int)(cx + 0.5f), y = (int)(cy + 0.5f);
     if (x == sx && y == sy) return;
-    sx = x; sy = y; lx_last_wx = x; lx_last_wy = y;   /* our own move: not taken as the user's */
+    sx = x; sy = y; lx_last_wx = x; lx_last_wy = y;   /* our own move (drawable pixels): not taken as the user's */
     SDL_Event e; SDL_zero(e); e.type = lx_ev_warp; e.user.code = 0; e.user.data1 = (void *)(intptr_t)x; e.user.data2 = (void *)(intptr_t)y;
     SDL_PushEvent(&e);
 }
-void rt_overlay_enable(int on) { (void)on; }   /* no overlay on Linux (MangoHud works with the Vulkan build) */
+static volatile int lx_ov_on = -1;
+static int lx_ov_init(void) {
+    int v = __atomic_load_n(&lx_ov_on, __ATOMIC_RELAXED);
+    if (v < 0) {
+        const char *e = getenv("WZM_OVERLAY");
+        v = (e && *e) ? (strcmp(e, "0") != 0) : (rt_setting_int("overlay", "enabled", 0) != 0);
+        __atomic_store_n(&lx_ov_on, v, __ATOMIC_RELAXED);
+    }
+    return v;
+}
+void rt_overlay_enable(int on) { __atomic_store_n(&lx_ov_on, on ? 1 : 0, __ATOMIC_RELAXED); }
+int rt_overlay_enabled(void) { return lx_ov_init(); }
 
 /* ---------------- keys ---------------- */
 static int lx_sc_to_vk(SDL_Scancode s) {
@@ -209,9 +236,18 @@ static int lx_mouse_code(int sdl_button) {   /* binding code of a mouse button (
                           case SDL_BUTTON_X1: return KC_MOUSE + 3; case SDL_BUTTON_X2: return KC_MOUSE + 4; }
     return 0;
 }
-static void lx_client_size(void) {   /* the real drawable size (the Vulkan surface size) */
-    int dw = 0, dh = 0; SDL_Vulkan_GetDrawableSize(lx_win, &dw, &dh);
-    if (dw > 0 && dh > 0 && (dw != cl_w || dh != cl_h)) { cl_w = dw; cl_h = dh; fprintf(stderr, "[window] drawable area %dx%d\n", dw, dh); fflush(stderr); }
+static int lx_client_size(int bump_gen) {   /* the real drawable size (the Vulkan surface size); 1 = changed */
+    int dw = 0, dh = 0, lw = 0, lh = 0;
+    SDL_GetWindowSize(lx_win, &lw, &lh);
+    SDL_Vulkan_GetDrawableSize(lx_win, &dw, &dh);
+    if (dw > 0 && dh > 0 && (dw != cl_w || dh != cl_h)) {
+        if (bump_gen && cl_w > 0 && cl_h > 0) { fs_prev_w = cl_w; fs_prev_h = cl_h; }
+        cl_w = dw; cl_h = dh;
+        if (bump_gen) win_resize_gen++;
+        fprintf(stderr, "[window] drawable area %dx%d (logical %dx%d)\n", dw, dh, lw, lh); fflush(stderr);
+        return 1;
+    }
+    return 0;
 }
 /* F11: SDL's desktop fullscreen <-> the normal window. The game is not told: it keeps its size, Vulkan scales its
  * frames (the game makes a new swapchain for the new window size, shims_vulkan.c). */
@@ -227,27 +263,49 @@ static void lx_fullscreen_toggle(void) {
     } else {
         if (SDL_SetWindowFullscreen(lx_win, 0) != 0) { fprintf(stderr, "[window] F11: leaving fullscreen failed: %s\n", SDL_GetError()); return; }
         if (lx_fs_saved) { SDL_SetWindowSize(lx_win, lx_fs_w, lx_fs_h); SDL_SetWindowPosition(lx_win, lx_fs_x, lx_fs_y); }
-        else {   /* started fullscreen: [display] width x height (else 1600 x 900), at most 90 % of the desktop, centred */
-            extern int rt_setting_int(const char *, const char *, int);
-            int sw = rt_setting_int("display", "width", 0), sh = rt_setting_int("display", "height", 0); if (sw < 320 || sh < 200) { sw = 1600; sh = 900; }
-            SDL_DisplayMode dm; int di = SDL_GetWindowDisplayIndex(lx_win);
-            if (SDL_GetDesktopDisplayMode(di < 0 ? 0 : di, &dm) == 0 && dm.w > 0 && dm.h > 0) {
-                int aw = dm.w * 9 / 10, ah = dm.h * 9 / 10;
-                if (sw > aw || sh > ah) { double k = (double)aw / sw < (double)ah / sh ? (double)aw / sw : (double)ah / sh; sw = (int)(sw * k) & ~1; sh = (int)(sh * k) & ~1; }
+        else {   /* started fullscreen: WZM_WIDTH/HEIGHT or [display] width x height (else 1600 x 900), fitted to work area, centred */
+            const char *ws = getenv("WZM_WIDTH"), *hs = getenv("WZM_HEIGHT");
+            int sw = (ws && *ws) ? atoi(ws) : rt_setting_int("display", "width", 0);
+            int sh = (hs && *hs) ? atoi(hs) : rt_setting_int("display", "height", 0);
+            if (sw < 320 || sh < 200) { sw = 1600; sh = 900; }
+            int di = SDL_GetWindowDisplayIndex(lx_win); if (di < 0) di = 0;
+#ifdef __APPLE__
+            SDL_Rect ur;
+            if (SDL_GetDisplayUsableBounds(di, &ur) == 0 && ur.w > 320 && ur.h > 200) {
+                int mw = ur.w, mh = ur.h > 232 ? ur.h - 32 : ur.h;
+                if (sw > mw || sh > mh) { double k = (double)mw / sw < (double)mh / sh ? (double)mw / sw : (double)mh / sh; sw = (int)(sw * k) & ~1; sh = (int)(sh * k) & ~1; }
+            } else
+#endif
+            {
+                SDL_DisplayMode dm;
+                if (SDL_GetDesktopDisplayMode(di, &dm) == 0 && dm.w > 0 && dm.h > 0) {
+                    int aw = dm.w * 9 / 10, ah = dm.h * 9 / 10;
+                    if (sw > aw || sh > ah) { double k = (double)aw / sw < (double)ah / sh ? (double)aw / sw : (double)ah / sh; sw = (int)(sw * k) & ~1; sh = (int)(sh * k) & ~1; }
+                }
             }
+            if (sw < 320) sw = 320; if (sh < 200) sh = 200;
             SDL_SetWindowSize(lx_win, sw, sh); SDL_SetWindowPosition(lx_win, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED);
         }
     }
     lx_fs = full;
-    lx_client_size();
-    win_resize_gen++;
-    fprintf(stderr, "[window] F11: %s, %dx%d (the game keeps %dx%d, scaled to fit)\n", full ? "fullscreen" : "windowed", cl_w, cl_h, win_w, win_h); fflush(stderr);
+    if (lx_client_size(0)) win_resize_gen++;
+    { int lw = 0, lh = 0; SDL_GetWindowSize(lx_win, &lw, &lh);
+      fprintf(stderr, "[window] F11: %s, drawable %dx%d (logical %dx%d; the game keeps %dx%d, scaled to fit)\n",
+              full ? "fullscreen" : "windowed", cl_w, cl_h, lw, lh, win_w, win_h); fflush(stderr); }
     lx_kbm_update();
 }
 static void lx_event(const SDL_Event *e) {
     if (e->type == lx_ev_kbm) { lx_kbm_update(); return; }
     if (e->type == lx_ev_warp) {
-        if (!kbm_cap && (SDL_GetWindowFlags(lx_win) & SDL_WINDOW_INPUT_FOCUS)) SDL_WarpMouseInWindow(lx_win, (int)(intptr_t)e->user.data1, (int)(intptr_t)e->user.data2);
+        if (!kbm_cap && (SDL_GetWindowFlags(lx_win) & SDL_WINDOW_INPUT_FOCUS)) {
+            float wx = (float)(int)(intptr_t)e->user.data1, wy = (float)(int)(intptr_t)e->user.data2;
+            lx_unscale_mouse(&wx, &wy);   /* SDL_WarpMouseInWindow takes logical points, not drawable pixels */
+            int ww = 0, wh = 0; SDL_GetWindowSize(lx_win, &ww, &wh);
+            int ix = (int)(wx + 0.5f), iy = (int)(wy + 0.5f);
+            if (ww > 0) { if (ix < 0) ix = 0; if (ix >= ww) ix = ww - 1; }
+            if (wh > 0) { if (iy < 0) iy = 0; if (iy >= wh) iy = wh - 1; }
+            SDL_WarpMouseInWindow(lx_win, ix, iy);
+        }
         return;
     }
     switch (e->type) {
@@ -255,7 +313,13 @@ static void lx_event(const SDL_Event *e) {
     case SDL_WINDOWEVENT:
         switch (e->window.event) {
         case SDL_WINDOWEVENT_CLOSE: lx_close(); break;
-        case SDL_WINDOWEVENT_SIZE_CHANGED: lx_client_size(); break;
+        case SDL_WINDOWEVENT_SIZE_CHANGED: lx_client_size(1); break;
+        case SDL_WINDOWEVENT_DISPLAY_CHANGED: {
+            int hz = lx_query_refresh_hz(SDL_GetWindowDisplayIndex(lx_win));
+            if (hz > 0) __atomic_store_n(&win_refresh_hz, hz, __ATOMIC_RELAXED);
+            lx_client_size(1);
+            break;
+        }
         case SDL_WINDOWEVENT_ENTER: __atomic_store_n(&lx_mouse_in, 1, __ATOMIC_RELAXED); break;
         case SDL_WINDOWEVENT_LEAVE: __atomic_store_n(&lx_mouse_in, 0, __ATOMIC_RELAXED); break;
         case SDL_WINDOWEVENT_FOCUS_LOST: case SDL_WINDOWEVENT_MINIMIZED:
@@ -298,8 +362,8 @@ static void lx_event(const SDL_Event *e) {
         if (kbm_cap) { if (e->motion.xrel || e->motion.yrel) md_add((float)e->motion.xrel, (float)e->motion.yrel); break; }
         { float rmx = (float)e->motion.x, rmy = (float)e->motion.y; lx_scale_mouse(&rmx, &rmy);
           __atomic_store_n(&lx_mouse_in, 1, __ATOMIC_RELAXED);
-          __atomic_store_n(&lx_mouse_x, (int)rmx, __ATOMIC_RELAXED);
-          __atomic_store_n(&lx_mouse_y, (int)rmy, __ATOMIC_RELAXED);
+          __atomic_store_n(&lx_mouse_x, (int)(rmx + 0.5f), __ATOMIC_RELAXED);
+          __atomic_store_n(&lx_mouse_y, (int)(rmy + 0.5f), __ATOMIC_RELAXED);
           float mx = clampf_(rmx, cl_W() - 1), my = clampf_(rmy, cl_H() - 1);
           if (btn_down[0] && (e->motion.state & SDL_BUTTON_LMASK)) tq_touch(2, 0, mx, my, 0);
           if (btn_down[1] && (e->motion.state & SDL_BUTTON_RMASK)) tq_touch(2, 1, mx, my, 0); }
@@ -316,7 +380,8 @@ static void lx_event(const SDL_Event *e) {
         float rx0 = (float)px0, ry0 = (float)py0; lx_scale_mouse(&rx0, &ry0);
         float x = clampf_(rx0, cl_W() - 1), y0 = clampf_(ry0, cl_H() - 1);
         static int px = -1; if (px < 0) { const char *ev = getenv("WZM_WHEEL_PX"); px = ev && atoi(ev) > 0 ? atoi(ev) : 90; }
-        float d = (float)(n * px), y1 = clampf_(y0 + d, cl_H() - 1);
+        float sy = 1.0f; { int ww = 0, wh = 0; SDL_GetWindowSize(lx_win, &ww, &wh); if (wh > 0 && cl_h > 0) sy = (float)cl_h / (float)wh; }
+        float d = (float)(n * px) * sy, y1 = clampf_(y0 + d, cl_H() - 1);
         int64_t t = now_ms_();
         tq_touch(0, 2, x, y0, t);
         for (int k = 1; k <= 4; k++) tq_touch(2, 2, x, y0 + (y1 - y0) * k / 4, t + 16 * k);
@@ -361,7 +426,7 @@ static pthread_mutex_t mac_call_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t mac_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t mac_cv = PTHREAD_COND_INITIALIZER;
 static int mac_req_type, mac_req_done, mac_sdl_inited, mac_win_loop, mac_exit_code;
-static int mac_disp_w, mac_disp_h;
+static int mac_disp_w, mac_disp_h, mac_disp_hz, mac_usable_w, mac_usable_h;
 static void *mac_surf_inst; static uint64_t mac_surf_out; static int mac_surf_ok;
 static Uint32 lx_ev_mac_req = (Uint32)-1;
 
@@ -372,6 +437,7 @@ static int mac_ensure_sdl(void) {
     SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
     SDL_SetHint(SDL_HINT_MOUSE_FOCUS_CLICKTHROUGH, "1");
     SDL_SetHint(SDL_HINT_VIDEO_MINIMIZE_ON_FOCUS_LOSS, "0");
+    SDL_SetHint(SDL_HINT_VIDEO_MAC_FULLSCREEN_SPACES, "0");
     SDL_SetHint(SDL_HINT_MOUSE_RELATIVE_MODE_WARP, "0");
     if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMECONTROLLER | SDL_INIT_EVENTS) != 0) {
         fprintf(stderr, "[window] SDL_Init failed: %s\n", SDL_GetError());
@@ -391,18 +457,30 @@ static void mac_do_open_window(void) {
                 vk_path ? vk_path : "(null)", SDL_GetError());
         SDL_Vulkan_LoadLibrary(NULL);
     }
-    Uint32 fl = SDL_WINDOW_VULKAN | SDL_WINDOW_SHOWN | (win_borderless ? SDL_WINDOW_FULLSCREEN_DESKTOP : 0);
+    Uint32 fl = SDL_WINDOW_VULKAN | SDL_WINDOW_SHOWN
+              | (win_borderless ? SDL_WINDOW_FULLSCREEN_DESKTOP : 0)
+              | (win_hidpi ? SDL_WINDOW_ALLOW_HIGHDPI : 0);
     SDL_Window *w = SDL_CreateWindow("Warzone Mobile (recompiled)", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, win_w, win_h, fl);
     if (!w) { fprintf(stderr, "[window] SDL_CreateWindow failed: %s\n", SDL_GetError()); return; }
-    { int dw = 0, dh = 0; SDL_Vulkan_GetDrawableSize(w, &dw, &dh);
-      if (dw > 0 && dh > 0 && (dw != win_w || dh != win_h)) {
-          fprintf(stderr, "[window] drawable area is %dx%d (asked %dx%d): the game is told the real size\n", dw, dh, win_w, win_h);
-          win_w = dw; win_h = dh; } }
-    fprintf(stderr, "[window] SDL %d.%d.%d, video driver %s\n", SDL_MAJOR_VERSION, SDL_MINOR_VERSION, SDL_PATCHLEVEL, SDL_GetCurrentVideoDriver() ? SDL_GetCurrentVideoDriver() : "?");
+    int lw = 0, lh = 0, dw = 0, dh = 0;
+    SDL_GetWindowSize(w, &lw, &lh);
+    SDL_Vulkan_GetDrawableSize(w, &dw, &dh);
+    if (dw > 0 && dh > 0 && (dw != win_w || dh != win_h)) {
+        fprintf(stderr, "[window] drawable area is %dx%d (logical %dx%d, asked %dx%d, hidpi %d): the game is told the real size\n",
+                dw, dh, lw, lh, win_w, win_h, win_hidpi);
+        win_w = dw; win_h = dh;
+    }
+    int di = SDL_GetWindowDisplayIndex(w);
+    int hz = lx_query_refresh_hz(di);
+    if (hz > 0) { mac_disp_hz = hz; __atomic_store_n(&win_refresh_hz, hz, __ATOMIC_RELAXED); }
+    fprintf(stderr, "[window] SDL %d.%d.%d, video driver %s, display %dx%d @ %d Hz, logical %dx%d, drawable %dx%d, hidpi %d\n",
+            SDL_MAJOR_VERSION, SDL_MINOR_VERSION, SDL_PATCHLEVEL,
+            SDL_GetCurrentVideoDriver() ? SDL_GetCurrentVideoDriver() : "?",
+            mac_disp_w, mac_disp_h, rt_window_refresh_hz(), lw, lh, dw, dh, win_hidpi);
     lx_win = w; win_hwnd = w;
     { unsigned n = 8;
       if (SDL_Vulkan_GetInstanceExtensions(w, &n, lx_vk_exts)) lx_vk_nexts = (int)n; }
-    { int dw = 0, dh = 0; SDL_Vulkan_GetDrawableSize(w, &dw, &dh); if (dw > 0 && dh > 0) { cl_w = dw; cl_h = dh; } }
+    if (dw > 0 && dh > 0) { cl_w = dw; cl_h = dh; }
 }
 static int mac_handle_pending_req(void) {   /* called on OS thread 0; returns 1 if exit requested */
     pthread_mutex_lock(&mac_mu);
@@ -416,11 +494,20 @@ static int mac_handle_pending_req(void) {   /* called on OS thread 0; returns 1 
     void *inst = mac_surf_inst;
     pthread_mutex_unlock(&mac_mu);
     if (req == MAC_REQ_DISP_CFG) {
-        int dw = 0, dh = 0;
+        int dw = 0, dh = 0, dhz = 0, uw = 0, uh = 0;
         if (mac_ensure_sdl()) {
-            SDL_DisplayMode dm; if (SDL_GetDesktopDisplayMode(0, &dm) == 0 && dm.w > 0) { dw = dm.w; dh = dm.h; }
+            SDL_DisplayMode dm;
+            if (SDL_GetDesktopDisplayMode(0, &dm) == 0 && dm.w > 0 && dm.h > 0) { dw = dm.w; dh = dm.h; dhz = dm.refresh_rate; }
+            if (dhz <= 0) dhz = lx_query_refresh_hz(0);
+            SDL_Rect ur;
+            if (SDL_GetDisplayUsableBounds(0, &ur) == 0 && ur.w > 0 && ur.h > 0) { uw = ur.w; uh = ur.h; }
         }
-        pthread_mutex_lock(&mac_mu); mac_disp_w = dw; mac_disp_h = dh; mac_req_done = 1; pthread_cond_broadcast(&mac_cv); pthread_mutex_unlock(&mac_mu);
+        if (dhz > 0) __atomic_store_n(&win_refresh_hz, dhz, __ATOMIC_RELAXED);
+        pthread_mutex_lock(&mac_mu);
+        mac_disp_w = dw; mac_disp_h = dh; mac_disp_hz = dhz;
+        mac_usable_w = uw; mac_usable_h = uh;
+        mac_req_done = 1; pthread_cond_broadcast(&mac_cv);
+        pthread_mutex_unlock(&mac_mu);
     } else if (req == MAC_REQ_OPEN_WIN) {
         mac_do_open_window();
         pthread_mutex_lock(&mac_mu); mac_win_loop = (lx_win != NULL); mac_req_done = 1; pthread_cond_broadcast(&mac_cv); pthread_mutex_unlock(&mac_mu);
@@ -484,12 +571,29 @@ static void lx_window_open(void) {
     pthread_mutex_unlock(&mac_call_mu);
 }
 static void lx_display_config(const char *mode, int *sw, int *sh) {
-    if (strcmp(mode, "borderless")) return;
-    win_borderless = 1;
     pthread_mutex_lock(&mac_call_mu);
     mac_submit_req(MAC_REQ_DISP_CFG);
-    if (mac_disp_w > 0 && mac_disp_h > 0) { *sw = mac_disp_w; *sh = mac_disp_h; }
+    int dw = mac_disp_w, dh = mac_disp_h, uw = mac_usable_w, uh = mac_usable_h;
     pthread_mutex_unlock(&mac_call_mu);
+    if (!strcmp(mode, "borderless")) {
+        win_borderless = 1;
+        if (dw > 0 && dh > 0) { *sw = dw; *sh = dh; }
+        return;
+    }
+    int req_w = *sw >= 320 ? *sw : win_w;
+    int req_h = *sh >= 200 ? *sh : win_h;
+    if (uw > 320 && uh > 200) {
+        int mw = uw, mh = uh > 232 ? uh - 32 : uh;   /* leave ~32 pt for the macOS window title bar */
+        if (mw > 320 && mh > 200 && (req_w > mw || req_h > mh)) {
+            double k = (double)mw / req_w < (double)mh / req_h ? (double)mw / req_w : (double)mh / req_h;
+            int fw = (int)(req_w * k) & ~1, fh = (int)(req_h * k) & ~1;
+            if (fw < 320) fw = 320;
+            if (fh < 200) fh = 200;
+            fprintf(stderr, "[window] %dx%d does not fit the macOS usable area (%dx%d): using %dx%d\n",
+                    req_w, req_h, uw, uh, fw, fh);
+            *sw = fw; *sh = fh;
+        }
+    }
 }
 int rt_window_vk_instance_exts(const char **names, int max) {
     int n = lx_vk_nexts < max ? lx_vk_nexts : max;
@@ -527,6 +631,7 @@ static void *lx_window_thread(void *arg) {
       if (dw > 0 && dh > 0 && (dw != win_w || dh != win_h)) {
           fprintf(stderr, "[window] drawable area is %dx%d (asked %dx%d): the game is told the real size\n", dw, dh, win_w, win_h);
           win_w = dw; win_h = dh; } }
+    { int hz = lx_query_refresh_hz(SDL_GetWindowDisplayIndex(w)); if (hz > 0) __atomic_store_n(&win_refresh_hz, hz, __ATOMIC_RELAXED); }
     fprintf(stderr, "[window] SDL %d.%d.%d, video driver %s\n", SDL_MAJOR_VERSION, SDL_MINOR_VERSION, SDL_PATCHLEVEL, SDL_GetCurrentVideoDriver() ? SDL_GetCurrentVideoDriver() : "?");
     lx_win = w; win_hwnd = w;
     { int dw = 0, dh = 0; SDL_Vulkan_GetDrawableSize(w, &dw, &dh); if (dw > 0 && dh > 0) { cl_w = dw; cl_h = dh; } }

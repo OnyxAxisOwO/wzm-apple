@@ -958,6 +958,15 @@ static void h_android_surface(Ctx *c) {   /* (instance, pCreateInfo, pAllocator,
  * VkSurfaceCapabilitiesKHR: minImageCount 0, maxImageCount 4, currentExtent 8, minImageExtent 16, maxImageExtent 24,
  * maxImageArrayLayers 32, supportedTransforms 36, currentTransform 40, supportedCompositeAlpha 44, supportedUsageFlags 48
  * Android settings a desktop surface may not offer are replaced by supported ones (each change is logged). */
+static const char *pmode_name(uint32_t m) {
+    switch (m) {
+    case 0: return "IMMEDIATE";
+    case 1: return "MAILBOX";
+    case 2: return "FIFO";
+    case 3: return "FIFO_RELAXED";
+    default: return "OTHER";
+    }
+}
 static void sc_setup(void *dev, uint64_t sc, uint32_t gw, uint32_t gh, uint32_t ww, uint32_t wh, uint32_t fmt, uint32_t usage);
 static int scale_on(void) { static int on = -1; if (on < 0) { const char *e = getenv("WZM_SCALE"); on = !(e && !strcmp(e, "0")); } return on; }
 static void h_create_swapchain(Ctx *c) {   /* (device, pCreateInfo, pAllocator, pSwapchain) */
@@ -1020,17 +1029,28 @@ static void h_create_swapchain(Ctx *c) {   /* (device, pCreateInfo, pAllocator, 
         if (scale_on() && (u[11] != game_w || u[12] != game_h) && (caps[12] & 2)) u[14] |= 2;   /* TRANSFER_DST: we blit the game's frame in */
         if (caps[12] & 1) u[14] |= 1;                                                          /* TRANSFER_SRC: frame capture (wzm_shot.flag) */
         if (modes_f) {
-            uint32_t n = 16, m[16]; int ok = 0;
-            if (modes_f(last_phys, surface, &n, m) >= 0) for (uint32_t i = 0; i < n; i++) if (m[i] == u[22]) ok = 1;
+            uint32_t n = 16, m[16] = { 0 }; int ok = 0;
+            if (modes_f(last_phys, surface, &n, m) < 0) n = 0;
+            for (uint32_t i = 0; i < n; i++) if (m[i] == u[22]) ok = 1;
             if (!ok) { fprintf(stderr, "[vk] swapchain: present mode %u -> FIFO\n", u[22]); u[22] = 2; }
             /* [graphics] vsync = 1: FIFO (waits for the display); 0: MAILBOX (no tearing, no wait) or else IMMEDIATE;
-             * unset: the game's own choice. WZM_VSYNC wins. Applies to the next swapchain (restart or resolution change). */
+             * unset: the game's own choice (on macOS, default to FIFO so Metal paces cleanly up to display refresh).
+             * WZM_VSYNC wins. Applies to the next swapchain (restart or resolution change). */
             extern int rt_setting_int(const char *, const char *, int); const char *ve = getenv("WZM_VSYNC");
-            int vs = ve ? atoi(ve) : rt_setting_int("graphics", "vsync", -1);
+            int vs = (ve && *ve) ? atoi(ve) : rt_setting_int("graphics", "vsync", -1);
+#ifdef __APPLE__
+            if (vs < 0) vs = 1;
+#endif
             if (vs >= 0) {
                 int has_mb = 0, has_im = 0; for (uint32_t i = 0; i < n; i++) { if (m[i] == 1) has_mb = 1; if (m[i] == 0) has_im = 1; }
                 uint32_t want = vs ? 2 : has_mb ? 1 : has_im ? 0 : 2;
-                if (want != u[22]) fprintf(stderr, "[vk] swapchain: present mode %u -> %u (vsync %s)\n", u[22], want, vs ? "on" : "off");
+                if (want != u[22]) fprintf(stderr, "[vk] swapchain: present mode %u (%s) -> %u (%s) (vsync %s)\n",
+                                           u[22], pmode_name(u[22]), want, pmode_name(want), vs ? "on" : "off");
+#ifdef __APPLE__
+                if (want == 0) {
+                    fprintf(stderr, "[vk] swapchain: note: IMMEDIATE requested on macOS (vsync=0); FIFO (vsync=1) is recommended on Metal/MoltenVK for full display refresh without tearing or WindowServer contention\n");
+                }
+#endif
                 u[22] = want;
             }
         }
@@ -1048,7 +1068,9 @@ static void h_create_swapchain(Ctx *c) {   /* (device, pCreateInfo, pAllocator, 
             if (w > 0 && h > 0) { fprintf(stderr, "[vk] swapchain: size %ux%u -> %dx%d (window size)\n", u[11], u[12], w, h); u[11] = (uint32_t)w; u[12] = (uint32_t)h; } }
     }
     VkResult r = ((VkResult (*)(void *, void *, void *, void *))ENT()->host)(P(0), ci, NULL, P(3));
-    fprintf(stderr, "[vk] vkCreateSwapchainKHR %ux%u format %u, %u images -> %d\n", ((uint32_t *)ci)[11], ((uint32_t *)ci)[12], ((uint32_t *)ci)[9], ((uint32_t *)ci)[8], r);
+    fprintf(stderr, "[vk] vkCreateSwapchainKHR %ux%u format %u, %u images, present mode %u (%s) -> %d\n",
+            ((uint32_t *)ci)[11], ((uint32_t *)ci)[12], ((uint32_t *)ci)[9], ((uint32_t *)ci)[8],
+            ((uint32_t *)ci)[22], pmode_name(((uint32_t *)ci)[22]), r);
     uint32_t *u2 = (uint32_t *)ci;
     if (r == 0) { extern void rt_vk_set_render_size(uint32_t, uint32_t); rt_vk_set_render_size(game_w, game_h);
         plain_sc = ld64(A(3)); plain_dev = P(0); plain_fmt = u2[9]; plain_w = u2[11]; plain_h = u2[12]; plain_src = (u2[14] & 1) != 0;
@@ -4023,9 +4045,45 @@ void rt_pcache_save(void) {
     free(data);
 }
 static void h_create_pipeline_cache(Ctx *c) {   /* (device, pCreateInfo, pAllocator, pCache) */
-    VkResult r = ((VkResult (*)(void *, void *, void *, void *))ENT()->host)(P(0), P(1), NULL, P(3));
-    if (r == 0) { pthread_mutex_lock(&vk_mu); if (ngame_caches < 16) game_caches[ngame_caches++] = ld64(A(3)); pthread_mutex_unlock(&vk_mu);
-        fprintf(stderr, "[pcache] the game created a pipeline cache (%llu bytes of its own data)\n", (unsigned long long)ld64(A(1) + 24)); }
+    uint8_t ci[40];
+    void *pci = P(1);
+    uint64_t orig_sz = pci ? ld64(A(1) + 24) : 0;
+    static int skip_game = -1;
+    if (skip_game < 0) {
+        const char *e = getenv("WZM_SKIP_GAME_PCACHE");
+        skip_game = (e && *e && strcmp(e, "0") != 0);
+    }
+    int skipped = 0;
+    if (pci && skip_game && orig_sz > 0) {
+        memcpy(ci, pci, sizeof ci);
+        *(uint64_t *)(ci + 24) = 0;
+        *(uint64_t *)(ci + 32) = 0;
+        pci = ci;
+        skipped = 1;
+    } else if (!skipped && orig_sz >= (1ull << 20)) {
+        fprintf(stderr, "[pcache] loading game pipeline cache (%llu MB)...\n", (unsigned long long)(orig_sz >> 20));
+        fflush(stderr);
+    }
+    double t0 = mono();
+    VkResult r = ((VkResult (*)(void *, void *, void *, void *))ENT()->host)(P(0), pci, NULL, P(3));
+    double dt = mono() - t0;
+    if (r == 0) {
+        pthread_mutex_lock(&vk_mu);
+        if (ngame_caches < 16) game_caches[ngame_caches++] = ld64(A(3));
+        pthread_mutex_unlock(&vk_mu);
+        if (skipped) {
+            fprintf(stderr, "[pcache] the game created a pipeline cache (skipped %llu bytes of its own data via WZM_SKIP_GAME_PCACHE=1; %.3f s)\n",
+                    (unsigned long long)orig_sz, dt);
+        } else {
+            fprintf(stderr, "[pcache] the game created a pipeline cache (%llu bytes of its own data; %.3f s)\n",
+                    (unsigned long long)orig_sz, dt);
+        }
+        fflush(stderr);
+    } else {
+        fprintf(stderr, "[pcache] vkCreatePipelineCache failed (%d; %llu bytes%s, %.3f s)\n",
+                r, (unsigned long long)orig_sz, skipped ? ", skipped" : "", dt);
+        fflush(stderr);
+    }
     RET(r);
 }
 static void h_destroy_pipeline_cache(Ctx *c) {   /* (device, cache, pAllocator) */

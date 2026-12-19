@@ -127,8 +127,12 @@ void rt_crypto_selftest(Ctx *c) {
 #ifdef _WIN32
 #include <windows.h>
 #include <psapi.h>
+#elif defined(__APPLE__)
+#include <mach/mach.h>
+#include <mach/task_info.h>
+#include <pthread.h>
 #endif
-/* process CPU use since this consumer's last call (k = 0 console, 1 log), in % of one core (400% = four cores busy) */
+/* process CPU use since this consumer's last call (k = 0 console, 1 log, 2 overlay), in % of one core (400% = four cores busy) */
 double rt_cpu_percent(int k, int *ncores) {
 #ifdef _WIN32
     static ULONGLONG last_cpu[3], last_wall[3];
@@ -139,15 +143,67 @@ double rt_cpu_percent(int k, int *ncores) {
     last_cpu[k] = cpu; last_wall[k] = wall;
     SYSTEM_INFO si; GetSystemInfo(&si); if (ncores) *ncores = (int)si.dwNumberOfProcessors;
     return pct;
+#elif defined(__APPLE__)
+    static pthread_mutex_t cpu_mu = PTHREAD_MUTEX_INITIALIZER;
+    static double last_cpu[4], last_wall[4];
+    static int cached_cores;
+    if (k < 0 || k >= 4) k = 0;
+    if (cached_cores <= 0) {
+        long nc = sysconf(_SC_NPROCESSORS_ONLN);
+        cached_cores = nc > 0 ? (int)nc : 1;
+    }
+    if (ncores) *ncores = cached_cores;
+    double cpu = 0.0;
+    mach_task_basic_info_data_t bi;
+    mach_msg_type_number_t bc = MACH_TASK_BASIC_INFO_COUNT;
+    if (task_info(mach_task_self(), MACH_TASK_BASIC_INFO, (task_info_t)&bi, &bc) == KERN_SUCCESS) {
+        cpu += (double)bi.user_time.seconds + (double)bi.user_time.microseconds * 1e-6;
+        cpu += (double)bi.system_time.seconds + (double)bi.system_time.microseconds * 1e-6;
+    }
+    task_thread_times_info_data_t ti;
+    mach_msg_type_number_t tc = TASK_THREAD_TIMES_INFO_COUNT;
+    if (task_info(mach_task_self(), TASK_THREAD_TIMES_INFO, (task_info_t)&ti, &tc) == KERN_SUCCESS) {
+        cpu += (double)ti.user_time.seconds + (double)ti.user_time.microseconds * 1e-6;
+        cpu += (double)ti.system_time.seconds + (double)ti.system_time.microseconds * 1e-6;
+    }
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    double wall = (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+    pthread_mutex_lock(&cpu_mu);
+    double dcpu = cpu - last_cpu[k], dwall = wall - last_wall[k];
+    double pct = (last_wall[k] > 0.0 && dwall > 1e-6 && dcpu >= 0.0) ? (100.0 * dcpu / dwall) : 0.0;
+    last_cpu[k] = cpu; last_wall[k] = wall;
+    pthread_mutex_unlock(&cpu_mu);
+    return pct;
 #else
     if (ncores) *ncores = 1; (void)k; return 0;
 #endif
 }
 void rt_mem_numbers(double *priv_mb, double *ws_mb) {
-    *priv_mb = *ws_mb = 0;
+    if (priv_mb) *priv_mb = 0;
+    if (ws_mb) *ws_mb = 0;
 #ifdef _WIN32
     PROCESS_MEMORY_COUNTERS_EX pm; memset(&pm, 0, sizeof pm); pm.cb = sizeof pm;
-    if (K32GetProcessMemoryInfo(GetCurrentProcess(), (PROCESS_MEMORY_COUNTERS *)&pm, sizeof pm)) { *priv_mb = pm.PrivateUsage / 1048576.0; *ws_mb = pm.WorkingSetSize / 1048576.0; }
+    if (K32GetProcessMemoryInfo(GetCurrentProcess(), (PROCESS_MEMORY_COUNTERS *)&pm, sizeof pm)) {
+        if (priv_mb) *priv_mb = pm.PrivateUsage / 1048576.0;
+        if (ws_mb) *ws_mb = pm.WorkingSetSize / 1048576.0;
+    }
+#elif defined(__APPLE__)
+    double rss = 0.0, phys = 0.0;
+    mach_task_basic_info_data_t bi;
+    mach_msg_type_number_t bc = MACH_TASK_BASIC_INFO_COUNT;
+    if (task_info(mach_task_self(), MACH_TASK_BASIC_INFO, (task_info_t)&bi, &bc) == KERN_SUCCESS) {
+        rss = (double)bi.resident_size / 1048576.0;
+    }
+    task_vm_info_data_t vi;
+    mach_msg_type_number_t vc = TASK_VM_INFO_COUNT;
+    if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vi, &vc) == KERN_SUCCESS && vi.phys_footprint > 0) {
+        phys = (double)vi.phys_footprint / 1048576.0;
+    } else {
+        phys = rss;
+    }
+    if (priv_mb) *priv_mb = phys;
+    if (ws_mb) *ws_mb = rss;
 #endif
 }
 void rt_mem_line(char *b, size_t n) {
@@ -159,6 +215,11 @@ void rt_mem_line(char *b, size_t n) {
         snprintf(b, n, " | mem: private %llu MB, working set %llu MB, system commit %.1f/%.1f GB",
                  (unsigned long long)(pm.PrivateUsage >> 20), (unsigned long long)(pm.WorkingSetSize >> 20),
                  (double)(ms.ullTotalPageFile - ms.ullAvailPageFile) / 1073741824.0, (double)ms.ullTotalPageFile / 1073741824.0);
+#elif defined(__APPLE__)
+    double phys = 0.0, rss = 0.0;
+    rt_mem_numbers(&phys, &rss);
+    if (phys > 0.0 || rss > 0.0)
+        snprintf(b, n, " | mem: footprint %.0f MB, resident %.0f MB", phys, rss);
 #else
     (void)n;
 #endif
@@ -238,6 +299,7 @@ static void stage4(Ctx *c) {
         if (stat("abb52c86.decoded", &ist) != 0 && stat(ip, &ist) == 0) { pump(c, 2500); rt_dump_decoded(c, "/storage/emulated/0/Android/data/" PKG "/files/shard_cache/abb52c86314bfe23h09d1370ab70f589d1682ec5", "abb52c86"); }
     }
     double t0 = now_s(), next = t0 + 10;
+    rt_cpu_percent(1, NULL);   /* prime interval baseline so the 10 s log line reports real CPU% */
     /* The Lab mod's start page (assets/bootstrap/index.html, shown in a WebView on Android) drives the pre-login
      * stage through JsBridge: one second after loading it posts "sysReady" and "passPreloginFence", then polls the
      * "tos" query interface and posts "closeWebView" once isCDNIFinished. No WebView runs here, so do the same posts
@@ -1226,6 +1288,15 @@ static void *quit_watch(void *unused) {
 #if WZM_DEV
         if (access("wzm_dvardump.flag", F_OK) == 0) dvar_dump();
         if (access("wzm_dvarset.flag", F_OK) == 0) dvar_set_file();
+        if (access("wzm_setting.flag", F_OK) == 0) {
+            extern int rt_setting_set(const char *, const char *, const char *);
+            FILE *t = fopen("wzm_setting.flag", "rb"); char l[300], sec[64], key[64], val[128];
+            if (t) { while (fgets(l, sizeof l, t)) if (sscanf(l, "%63s %63s %127s", sec, key, val) == 3) { rt_setting_set(sec, key, val); fprintf(stderr, "[settings] %s.%s = %s (live, not saved)\n", sec, key, val); } fclose(t); }
+            unlink("wzm_setting.flag");
+        }
+        { extern volatile int rt_shot_request; if (access("wzm_shot.flag", F_OK) == 0) { unlink("wzm_shot.flag"); rt_shot_request = 1; } }
+        if (access("wzm_trace.flag", F_OK) == 0) { unlink("wzm_trace.flag"); extern volatile int rt_trace_request; rt_trace_request = 1; }
+        if (access("wzm_dynstate.flag", F_OK) == 0) { unlink("wzm_dynstate.flag"); extern void rt_dynstate_report(void); rt_dynstate_report(); }
         if (access("wzm_quit.flag", F_OK) == 0) {
             unlink("wzm_quit.flag");
             fprintf(stderr, "[boot] wzm_quit.flag found: exiting\n"); fflush(stderr);

@@ -18,9 +18,11 @@
 
 static int win_w = 1600, win_h = 900;
 static void *win_hwnd;
+static volatile int win_refresh_hz;
 int rt_window_width(void) { return win_w; }
 int rt_window_height(void) { return win_h; }
 void *rt_window_hwnd(void) { return win_hwnd; }
+int rt_window_refresh_hz(void) { return __atomic_load_n(&win_refresh_hz, __ATOMIC_RELAXED); }
 /* F11 fullscreen (2026-12-13): the game keeps the window size it was told at start (win_w x win_h, never changed
  * afterwards); only the real window changes. shims_vulkan.c scales the game's frames into the real window with the
  * same shape (black bars when the shapes differ) and the touches made in it are mapped back here (tq_touch). */
@@ -976,7 +978,7 @@ int rt_input_next(RtInputEv *e, int64_t now_ms) {
 #ifdef _WIN32
 static HANDLE ready;
 #endif
-static int win_borderless; static RECT win_mon;
+static int win_borderless; static int win_hidpi; static RECT win_mon;
 static int btn_down[2];                     /* left, right held (as fingers 0, 1) */
 static float clampf_(float v, float hi) { return v < 0 ? 0 : v > hi ? hi : v; }
 /* Windows virtual key -> Android KeyEvent keycode (0 = not mapped) */
@@ -1330,6 +1332,7 @@ static double gpu_load(void) {
     free(it); return sum > 100 ? 100 : sum;
 }
 void rt_overlay_enable(int on) { if (ov_on >= 0) ov_on = on ? 1 : 0; }   /* ADVANCED GRAPHICS menu; the 4 Hz timer shows / hides it */
+int rt_overlay_enabled(void) { return ov_on > 0 ? 1 : 0; }
 static void ov_update(HWND game) {
     if (!ov_hwnd) return;
     if (!ov_on || IsIconic(game) || !IsWindowVisible(game)) { ShowWindow(ov_hwnd, SW_HIDE); return; }
@@ -1449,9 +1452,14 @@ void rt_display_config(int *w, int *h) {
     { HMODULE u = GetModuleHandleA("user32.dll"); typedef BOOL (WINAPI *PFN)(HANDLE);   /* sharp pixels: no DPI bitmap stretching */
       PFN f = u ? (PFN)GetProcAddress(u, "SetProcessDpiAwarenessContext") : NULL; if (f) f((HANDLE)-4 /* PER_MONITOR_AWARE_V2 */); else SetProcessDPIAware(); }
 #endif
-    const char *mode = getenv("WZM_WINDOW_MODE"); if (!mode) mode = rt_setting("display", "mode", "windowed");
+    const char *mode = getenv("WZM_WINDOW_MODE"); if (!mode || !*mode) mode = rt_setting("display", "mode", "windowed");
     const char *ws = getenv("WZM_WIDTH"), *hs = getenv("WZM_HEIGHT");
-    int sw = ws ? atoi(ws) : rt_setting_int("display", "width", 0), sh = hs ? atoi(hs) : rt_setting_int("display", "height", 0);
+    int sw = (ws && *ws) ? atoi(ws) : rt_setting_int("display", "width", 0);
+    int sh = (hs && *hs) ? atoi(hs) : rt_setting_int("display", "height", 0);
+#ifdef __APPLE__
+    { const char *he = getenv("WZM_HIDPI");
+      win_hidpi = (he && *he) ? (atoi(he) != 0) : (rt_setting_int("display", "hidpi", 0) != 0); }
+#endif
 #ifdef _WIN32
     if (!strcmp(mode, "borderless")) {
         win_borderless = 1;
@@ -1476,7 +1484,7 @@ void rt_display_config(int *w, int *h) {
 #endif
     if (sw >= 320) win_w = sw;
     if (sh >= 200) win_h = sh;
-    fprintf(stderr, "[window] display %dx%d, %s\n", win_w, win_h, win_borderless ? "borderless" : "windowed");
+    fprintf(stderr, "[window] display %dx%d, %s%s\n", win_w, win_h, win_borderless ? "borderless" : "windowed", win_hidpi ? ", hidpi" : "");
     *w = win_w; *h = win_h;
 }
 void rt_window_open(void) {
