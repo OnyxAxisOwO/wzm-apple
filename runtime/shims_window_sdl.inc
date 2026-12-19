@@ -65,8 +65,13 @@ static volatile int lx_ov_on = -1;
 static int lx_ov_init(void) {
     int v = __atomic_load_n(&lx_ov_on, __ATOMIC_RELAXED);
     if (v < 0) {
+#ifdef __APPLE__
+        const int def_on = 1;
+#else
+        const int def_on = 0;
+#endif
         const char *e = getenv("WZM_OVERLAY");
-        v = (e && *e) ? (strcmp(e, "0") != 0) : (rt_setting_int("overlay", "enabled", 0) != 0);
+        v = (e && *e) ? (strcmp(e, "0") != 0) : (rt_setting_int("overlay", "enabled", def_on) != 0);
         __atomic_store_n(&lx_ov_on, v, __ATOMIC_RELAXED);
     }
     return v;
@@ -398,7 +403,17 @@ static void lx_event(const SDL_Event *e) {
         int shift = (SDL_GetModState() & KMOD_SHIFT) != 0;
         if (down) {
             if (kbm_capreq >= 0 && !rpt && gvk != VK_F10 && gvk != VK_F11 && gvk != VK_F12 && kbm_try_capture(gvk)) break;
-            if (gvk == VK_F12 && shift) break;                                                     /* (overlay: Windows only) */
+            if (gvk == VK_F12 && shift) {
+#ifdef __APPLE__
+                if (!rpt) {
+                    int on = !rt_overlay_enabled();
+                    rt_overlay_enable(on);
+                    fprintf(stderr, "[overlay] toggled %s (Shift+F12)\n", on ? "on" : "off");
+                    fflush(stderr);
+                }
+#endif
+                break;
+            }
             if (gvk == VK_F10) { if (!rpt) { extern volatile int rt_gfx_toggle_request; rt_gfx_toggle_request = 1; } break; }   /* ADVANCED GRAPHICS menu */
             if (gvk == VK_F11 && !shift) { if (!rpt) lx_fullscreen_toggle(); break; }               /* F11: fullscreen on / off */
             if (gvk == VK_F11 && shift) { if (!rpt) { extern int rt_vk_touch_mode_cycle(void); int m = rt_vk_touch_mode_cycle();

@@ -25,6 +25,14 @@ extern int rt_setting_set(const char *sec, const char *key, const char *val);
 extern int rt_settings_save(void);
 extern int rt_settings_gen(void);
 extern void rt_overlay_enable(int on);
+#ifdef __APPLE__
+extern int rt_overlay_enabled(void);
+extern void rt_vk_frame_stats2(double *fps, double *avg, double *mx);
+extern int rt_vk_frame_times(float *out, int n);
+extern void rt_vk_render_size(int *w, int *h);
+extern double rt_cpu_percent(int k, int *ncores);
+extern void rt_mem_numbers(double *priv_mb, double *ws_mb);
+#endif
 
 /* Every graphics option of the port (also in the launcher, tools/launcher/wzm_launcher.c). kind 0 int, 1 number, 2 word;
  * def = value when the ini has none (must match the code that reads it); clear = a negative value removes the key
@@ -340,7 +348,11 @@ void rt_gfx_command(const char *cmd) {
     if (!k || !valid(k, eq + 1, v, sizeof v)) { fprintf(stderr, "[gfx] rejected '%s'\n", cmd); fflush(stderr); return; }
     int clear = k->clear && atof(v) < 0;
     const char *old = rt_setting(k->sec, k->ini, NULL);
-    if (clear ? !old : (old && !strcmp(old, v))) return;
+    int ov_same = 1;
+#ifdef __APPLE__
+    if (!strcmp(key, "overlay")) ov_same = ((rt_overlay_enabled() != 0) == (atoi(v) != 0));
+#endif
+    if (clear ? !old : (old && !strcmp(old, v) && ov_same)) return;
     int scale_before = rt_gfx_render_scale();
     if (clear) { extern int rt_setting_del(const char *, const char *); rt_setting_del(k->sec, k->ini); }
     else rt_setting_set(k->sec, k->ini, v);
@@ -355,6 +367,117 @@ void rt_gfx_command(const char *cmd) {
     else if (!strcmp(key, "overlay")) rt_overlay_enable(atoi(v));
 }
 
+#ifdef __APPLE__
+static int ov_mode_setting(void) {
+    const char *e = getenv("WZM_OVERLAY_MODE");
+    const char *s = (e && *e) ? e : rt_setting("overlay", "mode", NULL);
+    if (!s || !*s) return 1;
+    if (streq_ci(s, "fps") || streq_ci(s, "compact")) return 1;
+    if (streq_ci(s, "full")) return 2;
+    if (streq_ci(s, "off") || streq_ci(s, "none")) return 0;
+    int m = atoi(s);
+    if (m <= 0) return 0;
+    return m >= 2 ? 2 : 1;
+}
+static int ov_pos_setting(void) {
+    const char *e = getenv("WZM_OVERLAY_POS");
+    const char *s = (e && *e) ? e : rt_setting("overlay", "position", NULL);
+    if (!s || !*s) s = rt_setting("overlay", "pos", NULL);
+    if (!s || !*s) return 1;   /* macOS default: top-right */
+    if (streq_ci(s, "tl") || streq_ci(s, "top-left") || streq_ci(s, "top_left") || streq_ci(s, "topleft")) return 0;
+    if (streq_ci(s, "tr") || streq_ci(s, "top-right") || streq_ci(s, "top_right") || streq_ci(s, "topright")) return 1;
+    if (streq_ci(s, "bl") || streq_ci(s, "bottom-left") || streq_ci(s, "bottom_left") || streq_ci(s, "bottomleft")) return 2;
+    if (streq_ci(s, "br") || streq_ci(s, "bottom-right") || streq_ci(s, "bottom_right") || streq_ci(s, "bottomright")) return 3;
+    if (isdigit((unsigned char)s[0])) {
+        int p = atoi(s);
+        if (p < 0) p = 0;
+        if (p > 3) p = 3;
+        return p;
+    }
+    return 1;
+}
+static int ov_int_setting(const char *env, const char *key, int def, int lo, int hi) {
+    const char *e = getenv(env);
+    const char *s = (e && *e) ? e : rt_setting("overlay", key, NULL);
+    int v = (s && *s) ? atoi(s) : def;
+    if (v < lo) v = lo;
+    if (v > hi) v = hi;
+    return v;
+}
+/* In-engine LUI performance overlay fields for recomp_lab/wzmGraphics.lua G.ovTick (macOS, 5 Hz via lab_gfx_tick).
+ * Formatted atomically into a scratch buffer first and only appended while keeping >=4608 bytes free for lab_lan_cfg/wzmnet_cfg. */
+static int append_apple_overlay_lua(char *buf, size_t n, int o) {
+    enum { OV_RESERVE = 4608 };
+    static double fps_ema, avg_ema;
+    static int ov_ticks;
+    int enabled = rt_overlay_enabled() != 0;
+    int mode = enabled ? ov_mode_setting() : 0;
+    if (!enabled || mode <= 0) {
+        fps_ema = 0.0; avg_ema = 0.0; ov_ticks = 0;
+        if (o + 10 < (int)n - OV_RESERVE) o += snprintf(buf + o, n - (size_t)o, "ov_on=0,");
+        return o;
+    }
+    int pos = ov_pos_setting();
+    int size = ov_int_setting("WZM_OVERLAY_SIZE", "size", 100, 60, 160);
+    int opacity = ov_int_setting("WZM_OVERLAY_OPACITY", "opacity", 65, 0, 100);
+    double fps = 0.0, avg = 0.0, mx = 0.0;
+    rt_vk_frame_stats2(&fps, &avg, &mx);
+    if (fps <= 0.01 && avg > 0.05) fps = 1000.0 / avg;
+    if (fps <= 0.01 && avg <= 0.01) {
+        fps_ema = 0.0; avg_ema = 0.0; ov_ticks = 0;
+    } else {
+        if (ov_ticks == 0 || fps_ema <= 0.01) {
+            fps_ema = fps;
+            avg_ema = avg > 0.05 ? avg : (1000.0 / fps);
+        } else {
+            fps_ema = fps_ema * 0.55 + fps * 0.45;
+            avg_ema = avg > 0.05 ? (avg_ema * 0.55 + avg * 0.45) : (1000.0 / fps_ema);
+        }
+        ov_ticks++;
+    }
+    int fps_i = (int)(fps_ema + 0.5);
+    unsigned fps_col = fps_i >= 55 ? 0x78e678u : (fps_i >= 30 ? 0xffd25au : 0xff6e6eu);
+    char ov[1536];
+    int k = 0;
+    #define OV_APP(...) do { if (k >= 0 && (size_t)k < sizeof ov) { int _w = snprintf(ov + k, sizeof ov - (size_t)k, __VA_ARGS__); if (_w < 0 || (size_t)_w >= sizeof ov - (size_t)k) k = -1; else k += _w; } } while (0)
+    OV_APP("ov_on=%d,overlay_pos=%d,overlay_size=%d,overlay_opacity=%d,", mode, pos, size, opacity);
+    if (mode == 1) {
+        if (fps_i > 0 && avg_ema > 0.05) OV_APP("ov_lines={{\"FPS %d | %.1f ms\",%u},},", fps_i, avg_ema, fps_col);
+        else OV_APP("ov_lines={{\"FPS 0\",%u},},", fps_col);
+    } else {
+        int tgt_fps = rt_gfx_fps_limit();
+        if (tgt_fps <= 0) tgt_fps = 60;
+        if (tgt_fps > 240) { int hz = rt_window_refresh_hz(); tgt_fps = hz > 0 ? hz : 120; }
+        double tgt_ms = 1000.0 / (double)tgt_fps;
+        int rw = 0, rh = 0; rt_vk_render_size(&rw, &rh);
+        int ncores = 0; double cpu = rt_cpu_percent(2, &ncores);
+        double priv_mb = 0.0, ws_mb = 0.0; rt_mem_numbers(&priv_mb, &ws_mb);
+        OV_APP("ov_target=%.1f,ov_lines={", tgt_ms);
+        OV_APP("{\"FPS   %d\",%u},", fps_i, fps_col);
+        if (avg_ema > 0.05) OV_APP("{\"FRAME %.1f ms (max %.0f)\",%u},", avg_ema, mx, 0xebebebu);
+        else OV_APP("{\"FRAME -- ms\",%u},", 0xebebebu);
+        if (rw > 0 && rh > 0) OV_APP("{\"RES   %d x %d\",%u},", rw, rh, 0xebebebu);
+        OV_APP("{\"CPU   %.0f%% (%dc)\",%u},", cpu, ncores > 0 ? ncores : 1, 0x6ec8ffu);
+        if (priv_mb > 0.0 || ws_mb > 0.0) OV_APP("{\"RAM   %.1f GB (rss %.1f)\",%u},", priv_mb / 1024.0, ws_mb / 1024.0, 0xe68cffu);
+        OV_APP("},ov_graph={");
+        float ft[64];
+        int m = rt_vk_frame_times(ft, 60);
+        for (int i = 0; i < m; i++) {
+            float v = (ft[i] >= 0.0f && ft[i] < 9999.0f) ? ft[i] : 0.0f;
+            OV_APP("%.1f,", v);
+        }
+        OV_APP("},");
+    }
+    #undef OV_APP
+    if (k > 0 && (size_t)k < sizeof ov && o + k < (int)n - OV_RESERVE) {
+        memcpy(buf + o, ov, (size_t)k);
+        o += k;
+        buf[o] = 0;
+    }
+    return o;
+}
+#endif
+
 /* Current values as a Lua table constructor, e.g. {render_scale=75,upscaler="fsr1",...} */
 int rt_gfx_cfg_lua(char *buf, size_t n) {
     int o = snprintf(buf, n, "{");
@@ -362,6 +485,9 @@ int rt_gfx_cfg_lua(char *buf, size_t n) {
         const GfxKey *k = &KEYS[i]; const char *v;
         if (!strcmp(k->key, "render_scale")) { o += snprintf(buf + o, n - o, "render_scale=%d,", rt_gfx_render_scale()); continue; }
         if (!strcmp(k->key, "fps_limit")) { o += snprintf(buf + o, n - o, "fps_limit=%d,", rt_gfx_fps_limit()); continue; }
+#ifdef __APPLE__
+        if (!strcmp(k->key, "overlay")) { o += snprintf(buf + o, n - o, "overlay=%d,", rt_overlay_enabled() ? 1 : 0); continue; }
+#endif
         v = rt_setting(k->sec, k->ini, NULL);
         if (!v || !*v) v = k->def;
         /* Anti-aliasing is on unless it was switched off (0). The phone profile leaves it off; then the menu's ANTI-ALIASING
@@ -384,6 +510,9 @@ int rt_gfx_cfg_lua(char *buf, size_t n) {
         w[j] = 0;
         if (o < (int)n - 96) o += snprintf(buf + o, n - o, "last_map=\"%s\",", w);
     }
+#ifdef __APPLE__
+    o = append_apple_overlay_lua(buf, n, o);
+#endif
     o += snprintf(buf + o, n - o, "}");
     return o;
 }

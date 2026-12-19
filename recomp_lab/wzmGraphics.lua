@@ -6010,51 +6010,61 @@ if not G or G.v~=2 then
   if s~=o.tv then o.tv=s o.text:setText(s) end
   local col=G.pingColor(l[#l]) if col~=o.tc then o.tc=col pcall(o.text.SetRGBFromInt,o.text,col) end
  end
- -- [perfov] PERFORMANCE OVERLAY on Android (2026-12-11; the PC draws its own in runtime/shims_window.c): the lines and the
- -- frame-time graph from wzm_android.js ([perfov]: cfg.ov_on 1 FPS only / 2 full, ov_lines {{text,color},...},
- -- ov_graph = the newest frame times in ms, ov_target = the frame time aimed at). A box in a corner of LUI.primaryRoot,
- -- kept its last (topmost) child, so it shows over the menus and the match HUD. Rebuilt when its shape changes.
+ -- [perfov] PERFORMANCE OVERLAY (in-engine LUI, used by Android and macOS): cfg.ov_on 1 FPS only / 2 full,
+ -- ov_lines {{text,color},...}, ov_graph = the newest frame times in ms, ov_target = the frame time aimed at.
+ -- A non-interactive box in a corner of LUI.primaryRoot, kept its last (topmost) child over menus and the match HUD.
  do
   local GN=60   -- graph bars
+  local function ovNoInput(e)
+   e._wzmNoInput=true
+   for _,fn in ipairs({'SetHandleMouseTree','SetHandleTouchTree','SetHandleMouse','SetHandleTouchInput','SetFocusable'}) do
+    if e[fn] then pcall(e[fn],e,false) end
+   end
+  end
   function G.ovClose() local o=G.ov;G.ov=nil if o and o.root then pcall(function() o.root:RemoveFromParent() end) end end
   function G.ovTick(cfg)
-   if not G.android then return end
    local root=LUI.primaryRoot
    local mode=type(cfg)=='table' and tonumber(cfg.ov_on) or 0
    if (mode~=1 and mode~=2) or type(cfg.ov_lines)~='table' or not root then if G.ov then G.ovClose() end return end
    local lines=cfg.ov_lines
+   local n=#lines
+   if n==0 then if G.ov then G.ovClose() end return end
    local graph=(mode==2 and type(cfg.ov_graph)=='table') and cfg.ov_graph or nil
    local sc=math.max(0.6,math.min(1.6,(tonumber(cfg.overlay_size) or 100)/100))
-   local pos=tonumber(cfg.overlay_pos) or 0
-   local op=math.max(0,math.min(1,(tonumber(cfg.overlay_opacity) or 60)/100))
-   local n=#lines
-   local fh,gap,pad=22*sc,4*sc,10*sc
-   local W=(mode==2 and 560 or 300)*sc
+   local pos=tonumber(cfg.overlay_pos) or (G.android and 0 or 1)
+   local op=math.max(0,math.min(1,(tonumber(cfg.overlay_opacity) or (G.android and 60 or 65))/100))
+   local compact=(mode==1 and not G.android)
+   local fh,gap,pad=(compact and 24 or 22)*sc,4*sc,(compact and 8 or 10)*sc
+   local px=compact and 12*sc or pad
+   local W=(mode==2 and (G.android and 560 or 400) or (compact and 260 or 300))*sc
    local gh=graph and 70*sc or 0
-   local H=pad*2+n*(fh+gap)+(graph and gh+pad or 0)
-   local sig=table.concat({mode,n,pos,sc,op,graph and 1 or 0},'|')
+   local linesH=n*fh+math.max(0,n-1)*gap
+   local H=pad*2+linesH+(graph and gh+pad or 0)
+   local sig=table.concat({mode,n,pos,sc,op,graph and 1 or 0,compact and 1 or 0},'|')
    local o=G.ov
    if not o or o.sig~=sig or o.parent~=root then
     G.ovClose()
     o={sig=sig,parent=root,texts={},tv={},tc={},bars={}}
     local r=LUI.UIElement.new();r.id='WZMPerfOverlay'
-    local m=18*sc
+    local m=(compact and 16 or 18)*sc
     local right=(pos==1 or pos==3);local bottom=(pos==2 or pos==3)
     local x1=right and -(m+W) or m;local y1=bottom and -(m+H) or m
     r:SetAnchorsAndPosition(right and 1 or 0,right and 0 or 1,bottom and 1 or 0,bottom and 0 or 1,x1*_1080p,(x1+W)*_1080p,y1*_1080p,(y1+H)*_1080p)
+    ovNoInput(r)
     local function box(x,y,w,h,col,a)
      local e=LUI.UIImage.new();e:SetAnchorsAndPosition(0,1,0,1,x*_1080p,(x+w)*_1080p,y*_1080p,(y+h)*_1080p)
-     e:SetRGBFromInt(col);e:SetAlpha(a);r:addElement(e);return e
+     e:SetRGBFromInt(col);e:SetAlpha(a);ovNoInput(e);r:addElement(e);return e
     end
     if op>0 then box(0,0,W,H,0,op) end
+    local align=(mode==1 and right) and LUI.Alignment.Right or LUI.Alignment.Left
     for i=1,n do
      local e=LUI.UIText.new();local y=pad+(i-1)*(fh+gap)
-     e:SetAnchorsAndPosition(0,1,0,1,pad*_1080p,(W-pad)*_1080p,y*_1080p,(y+fh)*_1080p)
-     e:SetFont(FONTS.GetFont(FONTS.PrimaryBold.File));e:SetFontSize(fh*_1080p);e:SetAlignment(LUI.Alignment.Left)
-     r:addElement(e);o.texts[i]=e
+     e:SetAnchorsAndPosition(0,1,0,1,px*_1080p,(W-px)*_1080p,y*_1080p,(y+fh)*_1080p)
+     e:SetFont(FONTS.GetFont(FONTS.PrimaryBold.File));e:SetFontSize(fh*_1080p);e:SetAlignment(align)
+     ovNoInput(e);r:addElement(e);o.texts[i]=e
     end
     if graph then
-     local gy=pad+n*(fh+gap)+pad/2;local gw=W-2*pad
+     local gy=pad+linesH+pad;local gw=W-2*pad
      o.g={x=pad,y=gy,w=gw,h=gh}
      box(pad,gy,gw,gh,0,math.max(0.25,op*0.6))
      for _,ms in ipairs({16.7,33.3}) do box(pad,gy+gh-gh*ms/50,gw,math.max(1,1.5*sc),0x5a5a5a,0.9) end   -- 60 / 30 fps

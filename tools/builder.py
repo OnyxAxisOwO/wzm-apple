@@ -220,8 +220,17 @@ def main():
         sh = os.path.join(dest, 'start-wzm.sh')
         icd_line = ''
         if a.target == 'macos' or (a.target == 'auto' and sys.platform == 'darwin'):
-            icd_line = ('if [ -z "${VK_ICD_FILENAMES:-}" ] && [ -f /opt/homebrew/etc/vulkan/icd.d/MoltenVK_icd.json ]; then\n'
-                        '  export VK_ICD_FILENAMES=/opt/homebrew/etc/vulkan/icd.d/MoltenVK_icd.json\nfi\n')
+            icd_line = (
+                '# Optional macOS windowed display / FPS / in-engine overlay overrides (windowed + FIFO V-Sync by default):\n'
+                '#   WZM_WIDTH=1600 WZM_HEIGHT=900        logical window size in points (fitted to display usable bounds)\n'
+                '#   WZM_HIDPI=0|1                        Retina 2x backing resolution (default 0; e.g. 1280x720 -> 2560x1440)\n'
+                '#   WZM_RENDER_SCALE=100                 internal render scale 25..100% (default 100 on macOS; 0 = game preset)\n'
+                '#   WZM_FPS_LIMIT=auto                   frame-rate limit: auto (display Hz, 60..240), 0 (game 30/60), or 20..1000\n'
+                '#   WZM_OVERLAY=1|0                      in-engine LUI FPS overlay (default 1 on macOS; toggle with Shift+F12)\n'
+                '#   WZM_OVERLAY_MODE=1|2|fps|full        1/fps = compact top-right FPS, 2/full = full stats + frame-time graph\n'
+                '#   WZM_OVERLAY_POS=0|1|2|3|tl|tr|bl|br  corner placement (default 1 / tr = top-right on macOS)\n'
+                'if [ -z "${VK_ICD_FILENAMES:-}" ] && [ -f /opt/homebrew/etc/vulkan/icd.d/MoltenVK_icd.json ]; then\n'
+                '  export VK_ICD_FILENAMES=/opt/homebrew/etc/vulkan/icd.d/MoltenVK_icd.json\nfi\n')
         with open(sh, 'w', newline='\n') as f:
             f.write('#!/bin/sh\n# start-wzm.sh - starts the recompiled game; its log goes to wzm_log.txt\ncd "$(dirname "$0")" || exit 1\n'
                     + icd_line +
