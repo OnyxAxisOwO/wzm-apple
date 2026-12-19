@@ -24,9 +24,37 @@ Ctx *rt_new_thread_ctx(void);
 void rt_release_thread_ctx(Ctx *c);
 static pthread_mutex_t create_lock = PTHREAD_MUTEX_INITIALIZER;
 
-static uint64_t slot_get(void *g) { return __atomic_load_n((uint64_t *)g, __ATOMIC_ACQUIRE); }
-static void slot_set(void *g, uint64_t v) { __atomic_store_n((uint64_t *)g, v, __ATOMIC_RELEASE); }
 #define IS_HOST(v) ((v) >= 0x10000)
+/* Bionic mutex (40 B), cond (48 B) and rwlock (56 B) only guarantee 4-byte alignment, and the game even copies
+ * an initialized mutex by value from an 8-byte-aligned stack slot to a 4-byte-aligned global (0x24f85ec).
+ * Always store the host pointer at offset +0; when g is only 4-byte aligned, use 32-bit acquire/release ops
+ * (lo then hi on publish; hi, lo, hi on fast read) so ARM64 never executes an unaligned 64-bit ldar/stlr. */
+static uint64_t slot_get_locked(void *g) {
+    if (((uintptr_t)g & 7u) == 0) return __atomic_load_n((uint64_t *)g, __ATOMIC_ACQUIRE);
+    uint32_t lo = __atomic_load_n((uint32_t *)g, __ATOMIC_RELAXED);
+    uint32_t hi = __atomic_load_n((uint32_t *)g + 1, __ATOMIC_RELAXED);
+    return (uint64_t)lo | ((uint64_t)hi << 32);
+}
+static uint64_t slot_get(void *g) {
+    if (((uintptr_t)g & 7u) == 0) return __atomic_load_n((uint64_t *)g, __ATOMIC_ACQUIRE);
+    uint32_t hi1 = __atomic_load_n((uint32_t *)g + 1, __ATOMIC_ACQUIRE);
+    if (hi1 != 0) {
+        uint32_t lo = __atomic_load_n((uint32_t *)g, __ATOMIC_ACQUIRE);
+        uint32_t hi2 = __atomic_load_n((uint32_t *)g + 1, __ATOMIC_ACQUIRE);
+        if (hi1 == hi2) return (uint64_t)lo | ((uint64_t)hi1 << 32);
+    }
+    return 0;   /* slow path under create_lock reads slot_get_locked(g) */
+}
+static void slot_set(void *g, uint64_t v) {   /* caller holds create_lock */
+    if (((uintptr_t)g & 7u) == 0) { __atomic_store_n((uint64_t *)g, v, __ATOMIC_RELEASE); return; }
+    if (v == 0) {
+        __atomic_store_n((uint32_t *)g + 1, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n((uint32_t *)g, 0u, __ATOMIC_RELEASE);
+    } else {
+        __atomic_store_n((uint32_t *)g, (uint32_t)v, __ATOMIC_RELEASE);
+        __atomic_store_n((uint32_t *)g + 1, (uint32_t)(v >> 32), __ATOMIC_RELEASE);
+    }
+}
 
 /* ---------------- mutex ---------------- */
 static pthread_mutex_t *mk_mutex(int type) {
@@ -38,7 +66,7 @@ static pthread_mutex_t *host_mutex(void *g) {
     uint64_t v = slot_get(g);
     if (IS_HOST(v)) return (pthread_mutex_t *)(uintptr_t)v;
     pthread_mutex_lock(&create_lock);
-    v = slot_get(g);
+    v = slot_get_locked(g);
     if (!IS_HOST(v)) { int type = (int)((v >> 14) & 3); v = (uint64_t)(uintptr_t)mk_mutex(type); slot_set(g, v); }
     pthread_mutex_unlock(&create_lock);
     return (pthread_mutex_t *)(uintptr_t)v;
@@ -53,9 +81,12 @@ void imp_pthread_mutex_init(Ctx *c) {
     RET(0);
 }
 void imp_pthread_mutex_destroy(Ctx *c) {
-    uint64_t v = slot_get(P(0));
+    pthread_mutex_lock(&create_lock);
+    uint64_t v = slot_get_locked(P(0));
+    slot_set(P(0), 0);
+    pthread_mutex_unlock(&create_lock);
     if (IS_HOST(v)) { pthread_mutex_destroy((pthread_mutex_t *)(uintptr_t)v); free((void *)(uintptr_t)v); }
-    slot_set(P(0), 0); RET(0);
+    RET(0);
 }
 void imp_pthread_mutex_lock(Ctx *c) { rt_wait_begin(c, "pthread_mutex_lock"); int r = pthread_mutex_lock(host_mutex(P(0))); rt_wait_end(); RET_PT(r); }
 void imp_pthread_mutex_unlock(Ctx *c) { RET_PT(pthread_mutex_unlock(host_mutex(P(0)))); }
@@ -69,7 +100,7 @@ static pthread_cond_t *host_cond(void *g) {
     uint64_t v = slot_get(g);
     if (IS_HOST(v)) return (pthread_cond_t *)(uintptr_t)v;
     pthread_mutex_lock(&create_lock);
-    v = slot_get(g);
+    v = slot_get_locked(g);
     if (!IS_HOST(v)) { pthread_cond_t *cv = malloc(sizeof *cv); pthread_cond_init(cv, NULL); v = (uint64_t)(uintptr_t)cv; slot_set(g, v); }
     pthread_mutex_unlock(&create_lock);
     return (pthread_cond_t *)(uintptr_t)v;
@@ -91,9 +122,12 @@ void imp_pthread_cond_init(Ctx *c) {
     RET(0);
 }
 void imp_pthread_cond_destroy(Ctx *c) {
-    uint64_t v = slot_get(P(0));
+    pthread_mutex_lock(&create_lock);
+    uint64_t v = slot_get_locked(P(0));
+    slot_set(P(0), 0);
+    pthread_mutex_unlock(&create_lock);
     if (IS_HOST(v)) { pthread_cond_destroy((pthread_cond_t *)(uintptr_t)v); free((void *)(uintptr_t)v); }
-    slot_set(P(0), 0); RET(0);
+    RET(0);
 }
 /* The engine's event set (0x1709d34; event: +0 manual-reset byte, +4 pthread mutex, +0x2c pthread cond, +0x5c signalled).
  * The guest wakes every waiter with pthread_cond_broadcast even for an auto-reset event, where only the first waiter
@@ -125,6 +159,8 @@ void rt_guest_event_wait(Ctx *c, uint64_t ev) {
     for (int i = rt_event_spin; i > 0 && !__atomic_load_n(sig, __ATOMIC_ACQUIRE); i--) {
 #if defined(__x86_64__) || defined(_M_X64)
         __builtin_ia32_pause();
+#elif defined(__aarch64__)
+        __asm__ __volatile__("yield" ::: "memory");
 #endif
     }
     pthread_mutex_t *m = host_mutex((void *)(uintptr_t)(ev + 4));
@@ -160,7 +196,7 @@ static pthread_rwlock_t *host_rw(void *g) {
     uint64_t v = slot_get(g);
     if (IS_HOST(v)) return (pthread_rwlock_t *)(uintptr_t)v;
     pthread_mutex_lock(&create_lock);
-    v = slot_get(g);
+    v = slot_get_locked(g);
     if (!IS_HOST(v)) { pthread_rwlock_t *l = malloc(sizeof *l); pthread_rwlock_init(l, NULL); v = (uint64_t)(uintptr_t)l; slot_set(g, v); }
     pthread_mutex_unlock(&create_lock);
     return (pthread_rwlock_t *)(uintptr_t)v;
@@ -172,9 +208,12 @@ void imp_pthread_rwlock_init(Ctx *c) {
     pthread_mutex_lock(&create_lock); slot_set(P(0), (uint64_t)(uintptr_t)l); pthread_mutex_unlock(&create_lock); RET(0);
 }
 void imp_pthread_rwlock_destroy(Ctx *c) {
-    uint64_t v = slot_get(P(0));
+    pthread_mutex_lock(&create_lock);
+    uint64_t v = slot_get_locked(P(0));
+    slot_set(P(0), 0);
+    pthread_mutex_unlock(&create_lock);
     if (IS_HOST(v)) { pthread_rwlock_destroy((pthread_rwlock_t *)(uintptr_t)v); free((void *)(uintptr_t)v); }
-    slot_set(P(0), 0); RET(0);
+    RET(0);
 }
 void imp_pthread_rwlock_rdlock(Ctx *c) { RET_PT(pthread_rwlock_rdlock(host_rw(P(0)))); }
 void imp_pthread_rwlock_wrlock(Ctx *c) { RET_PT(pthread_rwlock_wrlock(host_rw(P(0)))); }
@@ -201,13 +240,13 @@ static uint64_t key_dtor[KEY_MAX]; static pthread_key_t key_host[KEY_MAX]; stati
 void imp_pthread_key_create(Ctx *c) {
     pthread_mutex_lock(&create_lock);
     int k = -1; for (int i = 0; i < KEY_MAX; i++) if (!key_used[i]) { k = i; break; }
-    if (k < 0) { pthread_mutex_unlock(&create_lock); RET(EAGAIN); return; }
+    if (k < 0) { pthread_mutex_unlock(&create_lock); RET(LX_EAGAIN); return; }
     pthread_key_create(&key_host[k], NULL); key_dtor[k] = A(1); key_used[k] = 1;
     pthread_mutex_unlock(&create_lock);
     st32(A(0), (uint32_t)k); RET(0);
 }
 void imp_pthread_key_delete(Ctx *c) { int k = (int)A(0); if (k >= 0 && k < KEY_MAX && key_used[k]) { pthread_key_delete(key_host[k]); key_used[k] = 0; } RET(0); }
-void imp_pthread_setspecific(Ctx *c) { int k = (int)A(0); RET(k >= 0 && k < KEY_MAX && key_used[k] ? pthread_setspecific(key_host[k], P(1)) : 22); }
+void imp_pthread_setspecific(Ctx *c) { int k = (int)A(0); RET_PT(k >= 0 && k < KEY_MAX && key_used[k] ? pthread_setspecific(key_host[k], P(1)) : EINVAL); }
 void imp_pthread_getspecific(Ctx *c) { int k = (int)A(0); c->x[0] = (k >= 0 && k < KEY_MAX && key_used[k]) ? (uint64_t)(uintptr_t)pthread_getspecific(key_host[k]) : 0; }
 static void run_key_dtors(Ctx *c) {
     for (int round = 0; round < 4; round++) {
@@ -254,10 +293,12 @@ void imp_pthread_create(Ctx *c) {
     ThreadStart *ts = malloc(sizeof *ts); ts->start = A(2); ts->arg = A(3);
     int detached = A(1) ? (ld32(A(1)) & 1) : 0;
     pthread_attr_t at; pthread_attr_init(&at);
-    /* Host stack: recompiled frames are larger than ARM ones, so threads need big stacks. Leave the size unset so the
-     * thread gets the executable's default (link: --stack 256 MB): that is a *reservation*, committed on demand. A size
-     * set here is passed to CreateThread as the *commit* size -- 64 MB of commit charge per thread, which made thread
-     * creation fail once many threads were alive (curl: "getaddrinfo() thread failed to start"). */
+    /* Host stack: recompiled frames are larger than ARM ones, so threads need big stacks. Leave the size unset on
+     * Windows/Linux so the thread gets the executable's default (256 MB reservation, committed on demand). On macOS,
+     * secondary pthreads default to only 512 KB, so reserve 64 MB (demand-paged) explicitly. */
+#ifdef __APPLE__
+    pthread_attr_setstacksize(&at, 64 << 20);
+#endif
     if (detached) pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED);
     pthread_t t; int r = pthread_create(&t, &at, thread_tramp, ts);
     pthread_attr_destroy(&at);
@@ -289,6 +330,40 @@ void imp_gettid(Ctx *c) { imp_pthread_gettid_np(c); }
 
 /* ---------------- semaphores (bionic sem_t = 4 bytes) ---------------- */
 #define SEM_MAX 4096
+#ifdef __APPLE__
+/* macOS does not implement unnamed POSIX semaphores (sem_init returns ENOSYS). */
+typedef struct { pthread_mutex_t mu; pthread_cond_t cv; unsigned count; } HostSem;
+static uint64_t sem_key[SEM_MAX]; static HostSem *sem_val[SEM_MAX];
+static HostSem *host_sem(uint64_t g, int create, unsigned init) {
+    pthread_mutex_lock(&create_lock);
+    HostSem *s = NULL; int free_i = -1;
+    for (int i = 0; i < SEM_MAX; i++) { if (sem_key[i] == g) { s = sem_val[i]; break; } if (!sem_key[i] && free_i < 0) free_i = i; }
+    if (!s && create && free_i >= 0) {
+        s = malloc(sizeof *s); pthread_mutex_init(&s->mu, NULL); pthread_cond_init(&s->cv, NULL); s->count = init;
+        sem_key[free_i] = g; sem_val[free_i] = s;
+    }
+    pthread_mutex_unlock(&create_lock);
+    return s;
+}
+void imp_sem_init(Ctx *c) { host_sem(A(0), 1, (unsigned)A(2)); RET(0); }
+void imp_sem_destroy(Ctx *c) {
+    pthread_mutex_lock(&create_lock);
+    for (int i = 0; i < SEM_MAX; i++) if (sem_key[i] == A(0)) {
+        pthread_cond_destroy(&sem_val[i]->cv); pthread_mutex_destroy(&sem_val[i]->mu); free(sem_val[i]); sem_key[i] = 0; break;
+    }
+    pthread_mutex_unlock(&create_lock); RET(0);
+}
+void imp_sem_post(Ctx *c) {
+    HostSem *s = host_sem(A(0), 1, 0); if (!s) { RET(-1); return; }
+    pthread_mutex_lock(&s->mu); s->count++; pthread_cond_signal(&s->cv); pthread_mutex_unlock(&s->mu); RET(0);
+}
+void imp_sem_wait(Ctx *c) {
+    HostSem *s = host_sem(A(0), 1, 0); if (!s) { RET(-1); return; }
+    rt_wait_begin(c, "sem_wait");
+    pthread_mutex_lock(&s->mu); while (s->count == 0) pthread_cond_wait(&s->cv, &s->mu); s->count--; pthread_mutex_unlock(&s->mu);
+    rt_wait_end(); RET(0);
+}
+#else
 static uint64_t sem_key[SEM_MAX]; static sem_t *sem_val[SEM_MAX];
 static sem_t *host_sem(uint64_t g, int create, unsigned init) {
     pthread_mutex_lock(&create_lock);
@@ -306,3 +381,4 @@ void imp_sem_destroy(Ctx *c) {
 }
 void imp_sem_post(Ctx *c) { sem_t *s = host_sem(A(0), 1, 0); RET(sem_post(s)); }
 void imp_sem_wait(Ctx *c) { sem_t *s = host_sem(A(0), 1, 0); int r; rt_wait_begin(c, "sem_wait"); do { r = sem_wait(s); } while (r && errno == EINTR); rt_wait_end(); RET(r); }
+#endif

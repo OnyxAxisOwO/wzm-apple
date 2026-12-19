@@ -60,7 +60,7 @@ void rt_unwind_note(Ctx *c, uint64_t expected_sp);   /* rt.c: logs the first few
  * longjmp (0x1cae2cc -> setjmp at 0x1cb8508, after the CommonPopups SetupCancelButton error on every start)
  * landed with a wrong frame on Bazzite/clang (guest sp 0, read of 0xffffffffffffffe0). The Linux rt_hsetjmp marks
  * the buffer (word 4), so a longjmp into code still compiled with __builtin_setjmp takes __builtin_longjmp. */
-#if defined(_WIN32) || (defined(__x86_64__) && defined(__linux__))
+#if defined(_WIN32) || (defined(__x86_64__) && defined(__linux__)) || (defined(__APPLE__) && defined(__aarch64__))
 int rt_hsetjmp(void **buf) __attribute__((returns_twice, nothrow));
 __attribute__((noreturn)) void rt_hlongjmp(void **buf, int val);
 #define RT_SETJMP(b)  rt_hsetjmp(b)
@@ -127,6 +127,62 @@ static inline int rt_lx_errno(int e) {
     case 112: return 115;   /* EINPROGRESS */
     case 118: return 101;   /* ENETUNREACH */
     case 132: return 75;    /* EOVERFLOW */
+    default: return e;
+    }
+#elif defined(__APPLE__)
+    /* Darwin/BSD errno -> Linux errno (1..34 match except 11: EDEADLK on Darwin vs EAGAIN on Linux) */
+    switch (e) {
+    case 11:  return 35;    /* EDEADLK */
+    case 35:  return 11;    /* EAGAIN / EWOULDBLOCK */
+    case 36:  return 115;   /* EINPROGRESS */
+    case 37:  return 114;   /* EALREADY */
+    case 38:  return 88;    /* ENOTSOCK */
+    case 39:  return 89;    /* EDESTADDRREQ */
+    case 40:  return 90;    /* EMSGSIZE */
+    case 41:  return 91;    /* EPROTOTYPE */
+    case 42:  return 92;    /* ENOPROTOOPT */
+    case 43:  return 93;    /* EPROTONOSUPPORT */
+    case 44:  return 94;    /* ESOCKTNOSUPPORT */
+    case 45:  return 95;    /* ENOTSUP */
+    case 46:  return 96;    /* EPFNOSUPPORT */
+    case 47:  return 97;    /* EAFNOSUPPORT */
+    case 48:  return 98;    /* EADDRINUSE */
+    case 49:  return 99;    /* EADDRNOTAVAIL */
+    case 50:  return 100;   /* ENETDOWN */
+    case 51:  return 101;   /* ENETUNREACH */
+    case 52:  return 102;   /* ENETRESET */
+    case 53:  return 103;   /* ECONNABORTED */
+    case 54:  return 104;   /* ECONNRESET */
+    case 55:  return 105;   /* ENOBUFS */
+    case 56:  return 106;   /* EISCONN */
+    case 57:  return 107;   /* ENOTCONN */
+    case 58:  return 108;   /* ESHUTDOWN */
+    case 59:  return 109;   /* ETOOMANYREFS */
+    case 60:  return 110;   /* ETIMEDOUT */
+    case 61:  return 111;   /* ECONNREFUSED */
+    case 62:  return 40;    /* ELOOP */
+    case 63:  return 36;    /* ENAMETOOLONG */
+    case 64:  return 112;   /* EHOSTDOWN */
+    case 65:  return 113;   /* EHOSTUNREACH */
+    case 66:  return 39;    /* ENOTEMPTY */
+    case 69:  return 122;   /* EDQUOT */
+    case 70:  return 116;   /* ESTALE */
+    case 77:  return 37;    /* ENOLCK */
+    case 78:  return 38;    /* ENOSYS */
+    case 84:  return 75;    /* EOVERFLOW */
+    case 89:  return 125;   /* ECANCELED */
+    case 90:  return 43;    /* EIDRM */
+    case 91:  return 42;    /* ENOMSG */
+    case 92:  return 84;    /* EILSEQ */
+    case 94:  return 74;    /* EBADMSG */
+    case 96:  return 61;    /* ENODATA */
+    case 98:  return 63;    /* ENOSR */
+    case 99:  return 60;    /* ENOSTR */
+    case 100: return 71;    /* EPROTO */
+    case 101: return 62;    /* ETIME */
+    case 102: return 95;    /* EOPNOTSUPP */
+    case 104: return 131;   /* ENOTRECOVERABLE */
+    case 105: return 130;   /* EOWNERDEAD */
     default: return e;
     }
 #else

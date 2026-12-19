@@ -54,6 +54,12 @@ typedef struct _stat64 hstat_t;
 #include <arpa/inet.h>
 #include <netdb.h>
 #include <poll.h>
+#ifdef __APPLE__
+#include <sys/resource.h>
+#ifndef MSG_NOSIGNAL
+#define MSG_NOSIGNAL 0
+#endif
+#endif
 #define h_open open
 #define h_read read
 #define h_write write
@@ -231,6 +237,14 @@ static void fd_init(void) {
     /* the C runtime allows only 512 open files by default; the game's content system keeps many shard files open */
     int mx = _setmaxstdio(8192); if (mx < 0) mx = _setmaxstdio(2048);
     fprintf(stderr, "[io] host file limit %d\n", _getmaxstdio());
+#elif defined(__APPLE__)
+    struct rlimit rl;
+    if (getrlimit(RLIMIT_NOFILE, &rl) == 0 && rl.rlim_cur < 8192) {
+        rlim_t want = 8192;
+        if (rl.rlim_max != RLIM_INFINITY && want > rl.rlim_max) want = rl.rlim_max;
+        rl.rlim_cur = want;
+        setrlimit(RLIMIT_NOFILE, &rl);
+    }
 #endif
 }
 /* who holds the descriptors: printed once when the table or the host runs out (EMFILE) */
@@ -330,10 +344,17 @@ static int lx_net(int e) {
     case WSAECONNREFUSED: return 111; case WSAEHOSTUNREACH: return 113; case 0: return 0;
     default: return 5;   /* EIO */
     }
+#elif defined(__APPLE__)
+    return rt_lx_errno(e);
 #else
     return e;
 #endif
 }
+#ifdef __APPLE__
+static void hs_nosigpipe(hsock_t s) { int one = 1; setsockopt(s, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one); }
+#else
+static void hs_nosigpipe(hsock_t s) { (void)s; }
+#endif
 static int cdn_pending(uint64_t s);
 static int net_ready(uint64_t s, int want_read) {    /* 0-timeout poll of one socket */
     if (want_read && cdn_pending(s)) return 1;           /* CDN cache: a replayed response is waiting */
@@ -356,12 +377,18 @@ static int sa_in(uint64_t g, uint32_t glen, struct sockaddr_storage *h) {
     if (fam == 2) {
         if (glen < 16) return -1;
         struct sockaddr_in *a = (struct sockaddr_in *)h; a->sin_family = AF_INET;
+#ifdef __APPLE__
+        a->sin_len = sizeof *a;
+#endif
         memcpy(&a->sin_port, HP(g + 2), 2); memcpy(&a->sin_addr, HP(g + 4), 4);
         return (int)sizeof *a;
     }
     if (fam == 10) {
         if (glen < 28) return -1;
         struct sockaddr_in6 *a = (struct sockaddr_in6 *)h; a->sin6_family = AF_INET6;
+#ifdef __APPLE__
+        a->sin6_len = sizeof *a;
+#endif
         memcpy(&a->sin6_port, HP(g + 2), 2); memcpy(&a->sin6_flowinfo, HP(g + 4), 4);
         memcpy(&a->sin6_addr, HP(g + 8), 16); memcpy(&a->sin6_scope_id, HP(g + 24), 4);
         return (int)sizeof *a;
@@ -537,7 +564,12 @@ static int do_open_real(const char *gpath, int gflags, int mode) {
 #ifdef _WIN32
     if (h < 0 && rt_cdn_try(gpath, hp, gflags)) h = h_open(hp, hf, _S_IREAD | _S_IWRITE);   /* fetch missing content from the CDN */
 #endif
-    if (h < 0) { if (errno == EMFILE) { int e = errno; pthread_mutex_lock(&io_mu); fd_census("host C runtime limit"); pthread_mutex_unlock(&io_mu); errno = e; } return -1; }
+    if (h < 0) {
+        int e = errno;
+        if (e == EMFILE) { pthread_mutex_lock(&io_mu); fd_census("host C runtime limit"); pthread_mutex_unlock(&io_mu); }
+        errno = rt_lx_errno(e);
+        return -1;
+    }
     pthread_mutex_lock(&io_mu);
     int fd = fd_alloc(3);
     if (fd >= 0) { fds[fd].kind = FD_HOST; fds[fd].host = h; fds[fd].flags = gflags; fds[fd].cloexec = !!(gflags & G_O_CLOEXEC); snprintf(fds[fd].path, sizeof fds[fd].path, "%s", gpath); }
@@ -712,7 +744,7 @@ static int64_t do_read(int64_t fd, uint8_t *buf, size_t n) {
     if (f->kind == FD_PIPE_R) {
         Pipe *p = f->pipe;
         while (p->len == 0 && p->writers > 0) {
-            if (f->flags & G_O_NONBLOCK) { pthread_mutex_unlock(&io_mu); errno = EAGAIN; return -1; }
+            if (f->flags & G_O_NONBLOCK) { pthread_mutex_unlock(&io_mu); errno = LX_EAGAIN; return -1; }
             rt_io_wait(-1);
         }
         size_t k = n < p->len ? n : p->len;
@@ -731,7 +763,7 @@ static int64_t do_read(int64_t fd, uint8_t *buf, size_t n) {
     while (n > 0) {   /* host _read takes an unsigned int count */
         unsigned chunk = n > 0x40000000u ? 0x40000000u : (unsigned)n;
         int r = h_read(h, buf + total, chunk);
-        if (r < 0) return total ? total : -1;
+        if (r < 0) { errno = rt_lx_errno(errno); return total ? total : -1; }
         if (r == 0) break;
         total += r; n -= (size_t)r;
         if ((unsigned)r < chunk) break;
@@ -756,7 +788,7 @@ static int64_t do_write(int64_t fd, const uint8_t *buf, size_t n) {
             p->len += k; done += k; rt_io_signal();
         }
         pthread_mutex_unlock(&io_mu);
-        if (!done && n) { errno = EAGAIN; return -1; }
+        if (!done && n) { errno = LX_EAGAIN; return -1; }
         return (int64_t)done;
     }
     int kind = f->kind, h = f->host;
@@ -768,7 +800,7 @@ static int64_t do_write(int64_t fd, const uint8_t *buf, size_t n) {
     while (n > 0) {
         unsigned chunk = n > 0x40000000u ? 0x40000000u : (unsigned)n;
         int r = h_write(h, buf + total, chunk);
-        if (r < 0) return total ? total : -1;
+        if (r < 0) { errno = rt_lx_errno(errno); return total ? total : -1; }
         total += r; n -= (size_t)r;
         if (r == 0) break;
     }
@@ -798,7 +830,9 @@ static int host_of(int64_t fd) {
 static int64_t do_lseek(int64_t fd, int64_t off, int whence) {
     int h = host_of(fd);
     if (h < 0) { Fd *f = fd_get(fd); if (f && (f->kind == FD_NULL || f->kind == FD_RAND)) return 0; errno = f ? ESPIPE : EBADF; return -1; }
-    return (int64_t)h_lseek(h, off, whence);
+    int64_t r = (int64_t)h_lseek(h, off, whence);
+    if (r < 0) errno = rt_lx_errno(errno);
+    return r;
 }
 void imp_lseek(Ctx *c)   {
     int64_t r = do_lseek((int64_t)A(0), (int64_t)A(1), (int)A(2)); int e = errno;
@@ -815,7 +849,9 @@ static int64_t do_pread(int64_t fd, void *buf, size_t n, int64_t off) {
     if (!ReadFile(hh, buf, n > 0x7fffffff ? 0x7fffffff : (DWORD)n, &got, &ov)) { if (GetLastError() == ERROR_HANDLE_EOF) return 0; errno = EIO; return -1; }
     return (int64_t)got;
 #else
-    return (int64_t)pread(h, buf, n, off);
+    int64_t r = (int64_t)pread(h, buf, n, off);
+    if (r < 0) errno = rt_lx_errno(errno);
+    return r;
 #endif
 }
 void imp_pread(Ctx *c)       {
@@ -1057,7 +1093,7 @@ static int do_stat(const char *gp, uint64_t out) {
     uint64_t k = sm_key(gp); uint32_t g = __atomic_load_n(&neg_gen, __ATOMIC_ACQUIRE);
     sm_last = k;
     if (k && sm_hit(k)) { errno = ENOENT; return -1; }
-    hstat_t s; if (h_stat(hp, &s) != 0) { int e = errno; if (want_log()) fprintf(stderr, "[io] stat %s -> not found\n", gp); if (k && e == ENOENT) sm_store(k, g); errno = e; return -1; }
+    hstat_t s; if (h_stat(hp, &s) != 0) { int e = errno; if (want_log()) fprintf(stderr, "[io] stat %s -> not found\n", gp); if (k && e == ENOENT) sm_store(k, g); errno = rt_lx_errno(e); return -1; }
     put_stat(out, &s); return 0;
 }
 /* who keeps asking for a missing fastfile: guest return address + the frame-pointer chain, with the first logged misses */
@@ -1110,7 +1146,7 @@ void imp_access(Ctx *c) {
     uint64_t k = sm_key(P(0)); uint32_t g = __atomic_load_n(&neg_gen, __ATOMIC_ACQUIRE);
     if (k && sm_hit(k)) { errno = ENOENT; RET(-1); return; }
     int r = h_access(hp, 0);                             /* existence; permissions are not modelled */
-    if (r != 0 && k && errno == ENOENT) { sm_store(k, g); errno = ENOENT; }
+    if (r != 0) { int e = errno; if (k && e == ENOENT) sm_store(k, g); errno = rt_lx_errno(e); }
     if (want_log()) { int e = errno; fprintf(stderr, "[io] access %s -> %d\n", (char *)P(0), r); errno = e; }
     RET(r);
 }
@@ -1120,18 +1156,18 @@ void imp_statvfs(Ctx *c) { memset(P(1), 0, 112); st64(A(1), 4096); st64(A(1) + 8
 void imp_mkdir(Ctx *c) {
     neg_bump();
     char hp[2048]; rt_host_path(P(0), hp, sizeof hp); make_parents(hp);
-    int r = h_mkdir(hp, (int)A(1)); RET(r);
+    int r = h_mkdir(hp, (int)A(1)); if (r < 0) errno = rt_lx_errno(errno); RET(r);
 }
-void imp_rmdir(Ctx *c)  { neg_bump(); char hp[2048]; rt_host_path(P(0), hp, sizeof hp); RET(h_rmdir(hp)); }
-void imp_unlink(Ctx *c) { neg_bump(); char hp[2048]; rt_host_path(P(0), hp, sizeof hp); RET(h_unlink(hp)); }
-void imp_remove(Ctx *c) { neg_bump(); char hp[2048]; rt_host_path(P(0), hp, sizeof hp); RET(remove(hp) == 0 ? 0 : h_rmdir(hp)); }
+void imp_rmdir(Ctx *c)  { neg_bump(); char hp[2048]; rt_host_path(P(0), hp, sizeof hp); int r = h_rmdir(hp); if (r < 0) errno = rt_lx_errno(errno); RET(r); }
+void imp_unlink(Ctx *c) { neg_bump(); char hp[2048]; rt_host_path(P(0), hp, sizeof hp); int r = h_unlink(hp); if (r < 0) errno = rt_lx_errno(errno); RET(r); }
+void imp_remove(Ctx *c) { neg_bump(); char hp[2048]; rt_host_path(P(0), hp, sizeof hp); int r = remove(hp) == 0 ? 0 : h_rmdir(hp); if (r < 0) errno = rt_lx_errno(errno); RET(r); }
 void imp_rename(Ctx *c) {
     neg_bump();
     char a[2048], b[2048]; rt_host_path(P(0), a, sizeof a); rt_host_path(P(1), b, sizeof b);
 #ifdef _WIN32
     RET(MoveFileExA(a, b, MOVEFILE_REPLACE_EXISTING) ? 0 : -1);
 #else
-    RET(rename(a, b));
+    int r = rename(a, b); if (r < 0) errno = rt_lx_errno(errno); RET(r);
 #endif
 }
 void imp_fchmod(Ctx *c) { (void)c; RET(0); }
@@ -1350,8 +1386,47 @@ static uint64_t do_mmap(uint64_t addr, uint64_t len, int prot, int flags, int64_
         if (!m) { errno = ENOMEM; return ~0ull; }
         p = (uint64_t)(uintptr_t)m;
     }
+#elif defined(__APPLE__)
+    uint64_t p;
+    if (flags & G_MAP_FIXED) {
+        if (addr & 4095) { errno = EINVAL; return ~0ull; }
+        if ((addr & 16383) == 0 && (plen & 16383) == 0) {
+            void *m = mmap((void *)(uintptr_t)addr, plen, prot == G_PROT_NONE ? PROT_NONE : PROT_READ | PROT_WRITE,
+                           MAP_FIXED | MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if (m == MAP_FAILED) { errno = rt_lx_errno(errno); return ~0ull; }
+            p = (uint64_t)(uintptr_t)m;
+        } else {
+            /* Apple Silicon uses 16 KB pages while Android uses 4 KB. Handle sub-page MAP_FIXED without
+             * corrupting live sibling 4 KB sub-pages in the same 16 KB host page. */
+            uint64_t h_lo = addr & ~16383ull, h_hi = (addr + plen + 16383ull) & ~16383ull;
+            if (prot == G_PROT_NONE) {
+                uint64_t in_lo = (addr + 16383ull) & ~16383ull, in_hi = (addr + plen) & ~16383ull;
+                if (in_hi > in_lo) mprotect((void *)(uintptr_t)in_lo, (size_t)(in_hi - in_lo), PROT_NONE);
+            } else {
+                for (uint64_t pg = h_lo; pg < h_hi; pg += 16384) {
+                    if (mprotect((void *)(uintptr_t)pg, 16384, PROT_READ | PROT_WRITE) != 0) {
+                        void *m = mmap((void *)(uintptr_t)pg, 16384, PROT_READ | PROT_WRITE,
+                                       MAP_FIXED | MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+                        if (m == MAP_FAILED) { errno = rt_lx_errno(errno); return ~0ull; }
+                    }
+                }
+                memset((void *)(uintptr_t)addr, 0, (size_t)plen);
+            }
+            p = addr;
+        }
+    } else {
+        uint64_t hlen = (plen + 16383ull) & ~16383ull;
+        void *m = mmap(NULL, hlen, prot == G_PROT_NONE ? PROT_NONE : PROT_READ | PROT_WRITE,
+                       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (m == MAP_FAILED) { errno = rt_lx_errno(errno); return ~0ull; }
+        p = (uint64_t)(uintptr_t)m;
+    }
 #else
-    int hf = (flags & G_MAP_FIXED ? MAP_FIXED : 0) | MAP_PRIVATE | MAP_ANONYMOUS | (flags & 0x4000 ? MAP_NORESERVE : 0);
+    int hf = (flags & G_MAP_FIXED ? MAP_FIXED : 0) | MAP_PRIVATE | MAP_ANONYMOUS
+#ifdef MAP_NORESERVE
+             | (flags & 0x4000 ? MAP_NORESERVE : 0)
+#endif
+             ;
     void *m = mmap(flags & G_MAP_FIXED ? (void *)(uintptr_t)addr : NULL, plen, prot == G_PROT_NONE ? PROT_NONE : PROT_READ | PROT_WRITE, hf, -1, 0);
     if (m == MAP_FAILED) return ~0ull;
     uint64_t p = (uint64_t)(uintptr_t)m;
@@ -1398,6 +1473,25 @@ void imp_munmap(Ctx *c) {
         len -= cend - a; a = cend;
     }
     RET(0);
+#elif defined(__APPLE__)
+    if ((a & 16383) == 0 && (len & 16383) == 0) {
+        int r = munmap((void *)(uintptr_t)a, (size_t)len);
+        if (r < 0) errno = rt_lx_errno(errno);
+        RET(r);
+    } else {
+        uint64_t hlen = (len + 16383ull) & ~16383ull;
+        MEMORY_BASIC_INFORMATION mi;
+        if ((a & 16383) == 0 && VirtualQuery((void *)(uintptr_t)a, &mi, sizeof mi) &&
+            (uint64_t)(uintptr_t)mi.BaseAddress == a && (uint64_t)mi.RegionSize == hlen) {
+            int r = munmap((void *)(uintptr_t)a, (size_t)hlen);
+            if (r < 0) errno = rt_lx_errno(errno);
+            RET(r);
+        } else {
+            uint64_t in_lo = (a + 16383ull) & ~16383ull, in_hi = (a + len) & ~16383ull;
+            if (in_hi > in_lo) munmap((void *)(uintptr_t)in_lo, (size_t)(in_hi - in_lo));
+            RET(0);
+        }
+    }
 #else
     RET(munmap(P(0), (size_t)len));
 #endif
@@ -1416,6 +1510,19 @@ void imp_mprotect(Ctx *c) {
         }
     }
     RET(0);   /* pages stay read-write: recompiled code never executes from guest memory */
+#elif defined(__APPLE__)
+    if (prot != G_PROT_NONE) {
+        uint64_t h_lo = a & ~16383ull, h_hi = (a + len + 16383ull) & ~16383ull;
+        int r = mprotect((void *)(uintptr_t)h_lo, (size_t)(h_hi - h_lo), PROT_READ | PROT_WRITE);
+        if (r < 0) errno = rt_lx_errno(errno);
+        RET(r);
+    } else {
+        /* Only revoke strictly interior 16 KB pages so sibling 4 KB sub-pages are not made inaccessible. */
+        uint64_t in_lo = (a + 16383ull) & ~16383ull, in_hi = (a + len) & ~16383ull;
+        int r = (in_hi > in_lo) ? mprotect((void *)(uintptr_t)in_lo, (size_t)(in_hi - in_lo), PROT_NONE) : 0;
+        if (r < 0) errno = rt_lx_errno(errno);
+        RET(r);
+    }
 #else
     RET(mprotect((void *)(uintptr_t)a, len, prot == G_PROT_NONE ? PROT_NONE : PROT_READ | PROT_WRITE));
 #endif
@@ -1860,6 +1967,7 @@ void imp_socket(Ctx *c) {
     if (hd < 0) { fprintf(stderr, "[net] socket family %d not supported\n", dom); errno = 97; c->x[0] = ~0ull; return; }
     hsock_t h = socket(hd, type, proto);
     if (h == HS_BAD) NET_FAIL();
+    hs_nosigpipe(h);
     if (nb) hs_set_nonblock(h, 1);
     int fd = net_add(h, nb, ce);
     if (fd < 0) { hs_close(h); c->x[0] = ~0ull; return; }
@@ -2207,6 +2315,7 @@ static void *cdn_srv_conn(void *arg) {
 static void *cdn_srv_main(void *arg) {
     hsock_t l = (hsock_t)(uintptr_t)arg;
     for (;;) { hsock_t k = accept(l, NULL, NULL); if (k == HS_BAD) break;
+        hs_nosigpipe(k);
         pthread_t t; if (pthread_create(&t, NULL, cdn_srv_conn, (void *)(uintptr_t)k) == 0) pthread_detach(t); else hs_close(k); }
     return NULL;
 }
@@ -2364,6 +2473,7 @@ void imp_accept(Ctx *c) {
     hsock_t n = accept(h, (struct sockaddr *)&ss, &l);
     rt_wait_end();
     if (n == HS_BAD) NET_FAIL();
+    hs_nosigpipe(n);
     hs_set_nonblock(n, 0);       /* Linux: an accepted socket starts blocking (Windows would inherit the listener's mode) */
     if (A(1)) sa_out((struct sockaddr *)&ss, A(1), A(2));
     int fd = net_add(n, 0, 0); if (fd < 0) { hs_close(n); c->x[0] = ~0ull; return; }
@@ -2481,6 +2591,36 @@ static int opt_map(int lvl, int name, int *hl, int *hn) {
     if (lvl == 0) { *hl = IPPROTO_IP; if (name == 1) { *hn = 3; return 0; } if (name == 2) { *hn = 4; return 0; } return -1; }   /* IP_TOS, IP_TTL */
     if (lvl == 41) { *hl = IPPROTO_IPV6; if (name == 26) { *hn = 27; return 0; } return -1; }                                       /* IPV6_V6ONLY */
     return -1;
+#elif defined(__APPLE__)
+    if (lvl == 1) {                       /* Linux SOL_SOCKET (1) -> Darwin SOL_SOCKET (0xffff) */
+        *hl = SOL_SOCKET;
+        switch (name) {
+        case 2: *hn = SO_REUSEADDR; return 0;  case 3: *hn = SO_TYPE; return 0;      case 4: *hn = SO_ERROR; return 3;
+        case 6: *hn = SO_BROADCAST; return 0;  case 7: *hn = SO_SNDBUF; return 0;    case 8: *hn = SO_RCVBUF; return 0;
+        case 9: *hn = SO_KEEPALIVE; return 0;  case 13: *hn = SO_LINGER; return 2;   case 15: *hn = SO_REUSEPORT; return 0;
+        case 20: *hn = SO_RCVTIMEO; return 1;  case 21: *hn = SO_SNDTIMEO; return 1;
+        }
+        return -1;
+    }
+    if (lvl == 6) {                       /* IPPROTO_TCP */
+        *hl = IPPROTO_TCP;
+        switch (name) {
+        case 1: *hn = TCP_NODELAY; return 0;
+#ifdef TCP_KEEPALIVE
+        case 4: *hn = TCP_KEEPALIVE; return 0;
+#endif
+#ifdef TCP_KEEPINTVL
+        case 5: *hn = TCP_KEEPINTVL; return 0;
+#endif
+#ifdef TCP_KEEPCNT
+        case 6: *hn = TCP_KEEPCNT; return 0;
+#endif
+        }
+        return -1;
+    }
+    if (lvl == 0) { *hl = IPPROTO_IP; if (name == 1) { *hn = IP_TOS; return 0; } if (name == 2) { *hn = IP_TTL; return 0; } return -1; }
+    if (lvl == 41) { *hl = IPPROTO_IPV6; if (name == 26) { *hn = IPV6_V6ONLY; return 0; } return -1; }
+    return -1;
 #else
     *hl = lvl; *hn = name;                /* a Linux host uses the same numbers */
     return (lvl == 1 && (name == 20 || name == 21)) ? 1 : (lvl == 1 && name == 13) ? 2 : (lvl == 1 && name == 4) ? 3 : 0;
@@ -2498,6 +2638,10 @@ void imp_setsockopt(Ctx *c) {
     if (kind == 1) { DWORD ms = (DWORD)(ld64(A(3)) * 1000 + ld64(A(3) + 8) / 1000); r = setsockopt(h, hl, hn, (const char *)&ms, sizeof ms); }
     else if (kind == 2) { struct linger lg; lg.l_onoff = (u_short)ld32(A(3)); lg.l_linger = (u_short)ld32(A(3) + 4); r = setsockopt(h, hl, hn, (const char *)&lg, sizeof lg); }
     else { int v = (int)ld32(A(3)); r = setsockopt(h, hl, hn, (const char *)&v, sizeof v); }
+#elif defined(__APPLE__)
+    if (kind == 1) { struct timeval tv; tv.tv_sec = (time_t)ld64(A(3)); tv.tv_usec = (suseconds_t)ld64(A(3) + 8); r = setsockopt(h, hl, hn, &tv, sizeof tv); }
+    else if (kind == 2) { struct linger lg; lg.l_onoff = (int)ld32(A(3)); lg.l_linger = (int)ld32(A(3) + 4); r = setsockopt(h, hl, hn, &lg, sizeof lg); }
+    else { r = setsockopt(h, hl, hn, P(3), (socklen_t)A(4)); }
 #else
     r = setsockopt(h, hl, hn, P(3), (socklen_t)A(4));
 #endif
@@ -2521,6 +2665,24 @@ void imp_getsockopt(Ctx *c) {
     int v = 0, l = sizeof v; if (getsockopt(h, hl, hn, (char *)&v, &l)) NET_FAIL();
     if (kind == 3) { v = lx_net(v); if (v) { fprintf(stderr, "[net] connection attempt failed: errno %d\n", v); nst_count((uint64_t)h, NULL, -1, 0, v); } }
     st32(out, (uint32_t)v); st32(lenp, 4); RET(0);
+#elif defined(__APPLE__)
+    if (kind == 1) {
+        struct timeval tv; socklen_t l = sizeof tv; if (getsockopt(h, hl, hn, &tv, &l)) NET_FAIL();
+        st64(out, (uint64_t)tv.tv_sec); st64(out + 8, (uint64_t)tv.tv_usec); if (lenp) st32(lenp, 16); RET(0); return;
+    }
+    if (kind == 2) {
+        struct linger lg; socklen_t l = sizeof lg; if (getsockopt(h, hl, hn, &lg, &l)) NET_FAIL();
+        st32(out, (uint32_t)lg.l_onoff); st32(out + 4, (uint32_t)lg.l_linger); if (lenp) st32(lenp, 8); RET(0); return;
+    }
+    if (kind == 3) {
+        int v = 0; socklen_t l = sizeof v; if (getsockopt(h, hl, hn, &v, &l)) NET_FAIL();
+        v = lx_net(v); if (v) { fprintf(stderr, "[net] connection attempt failed: errno %d\n", v); nst_count((uint64_t)h, NULL, -1, 0, v); }
+        st32(out, (uint32_t)v); if (lenp) st32(lenp, 4); RET(0); return;
+    }
+    socklen_t l = lenp ? ld32(lenp) : 0;
+    if (getsockopt(h, hl, hn, P(3), &l)) NET_FAIL();
+    if (lenp) st32(lenp, l);
+    RET(0);
 #else
     socklen_t l = lenp ? ld32(lenp) : 0;
     if (getsockopt(h, hl, hn, P(3), &l)) NET_FAIL();
@@ -2563,6 +2725,7 @@ void imp_socketpair(Ctx *c) {
 #else
     int pr[2]; if (socketpair(AF_UNIX, SOCK_STREAM, 0, pr)) { errno = lx_net(errno); c->x[0] = ~0ull; return; }
     a = pr[0]; b = pr[1];
+    hs_nosigpipe(a); hs_nosigpipe(b);
 #endif
     if (nb) { hs_set_nonblock(a, 1); hs_set_nonblock(b, 1); }
     int fa = net_add(a, nb, ce), fb = fa >= 0 ? net_add(b, nb, ce) : -1;

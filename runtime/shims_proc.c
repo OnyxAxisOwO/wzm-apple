@@ -134,20 +134,20 @@ static int u8enc(uint32_t w, uint8_t *o) {
 void imp_mbtowc(Ctx *c) {
     if (!A(1)) { RET(0); return; }
     uint32_t w; int r = u8dec(P(1), (size_t)A(2), &w);
-    if (r < 0) { errno = EILSEQ; RET(-1); return; }
+    if (r < 0) { errno = rt_lx_errno(EILSEQ); RET(-1); return; }
     if (A(0)) st32(A(0), w); RET(r);
 }
 void imp_mbrtowc(Ctx *c) {
     if (!A(1)) { RET(0); return; }
     uint32_t w; int r = u8dec(P(1), (size_t)A(2), &w);
     if (r == -2) { c->x[0] = (uint64_t)-2; return; }
-    if (r < 0) { errno = EILSEQ; c->x[0] = (uint64_t)-1; return; }
+    if (r < 0) { errno = rt_lx_errno(EILSEQ); c->x[0] = (uint64_t)-1; return; }
     if (A(0)) st32(A(0), w); RET(r);
 }
 void imp_mbrlen(Ctx *c) { c->x[3] = c->x[2]; c->x[2] = c->x[1]; c->x[1] = c->x[0]; c->x[0] = 0; imp_mbrtowc(c); }
 void imp_wcrtomb(Ctx *c) {
     uint8_t tmp[4]; if (!A(0)) { RET(1); return; }
-    int r = u8enc((uint32_t)A(1), tmp); if (r < 0) { errno = EILSEQ; c->x[0] = (uint64_t)-1; return; }
+    int r = u8enc((uint32_t)A(1), tmp); if (r < 0) { errno = rt_lx_errno(EILSEQ); c->x[0] = (uint64_t)-1; return; }
     memcpy(P(0), tmp, (size_t)r); RET(r);
 }
 /* mbsnrtowcs(dst, const char **src, nms, len, ps) / mbsrtowcs(dst, src, len, ps) */
@@ -156,7 +156,7 @@ static void mbs2wcs(Ctx *c, uint64_t dst, uint64_t srcpp, size_t nms, size_t len
     while (dst == 0 || n < len) {
         uint32_t w; int r = u8dec(s + used, nms - used, &w);
         if (r == -2) break;
-        if (r < 0) { errno = EILSEQ; c->x[0] = (uint64_t)-1; if (dst) st64(srcpp, (uint64_t)(uintptr_t)(s + used)); return; }
+        if (r < 0) { errno = rt_lx_errno(EILSEQ); c->x[0] = (uint64_t)-1; if (dst) st64(srcpp, (uint64_t)(uintptr_t)(s + used)); return; }
         if (dst) st32(dst + 4 * n, w);
         if (r == 0) { if (dst) st64(srcpp, 0); c->x[0] = n; return; }
         used += (size_t)r; n++;
@@ -172,7 +172,7 @@ void imp_wcsnrtombs(Ctx *c) {
     const uint32_t *s = (const uint32_t *)(uintptr_t)ld64(srcpp); size_t out = 0, i = 0;
     for (; i < nwc; i++) {
         uint8_t tmp[4]; int r = u8enc(s[i], tmp);
-        if (r < 0) { errno = EILSEQ; c->x[0] = (uint64_t)-1; return; }
+        if (r < 0) { errno = rt_lx_errno(EILSEQ); c->x[0] = (uint64_t)-1; return; }
         if (s[i] == 0) { if (dst) { st64(srcpp, 0); } c->x[0] = out; return; }
         if (dst) { if (out + (size_t)r > len) break; memcpy(HP(dst + out), tmp, (size_t)r); }
         out += (size_t)r;

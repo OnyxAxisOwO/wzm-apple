@@ -10,6 +10,10 @@
 #include <windows.h>
 #include <process.h>
 #include <pthread.h>
+#elif defined(__APPLE__)
+#include <unistd.h>
+#include <sched.h>
+#include <pthread.h>
 #else
 #include <unistd.h>
 #include <sys/syscall.h>
@@ -34,6 +38,55 @@ static int64_t do_futex(uint64_t uaddr, int op, uint32_t val, uint64_t timeout) 
         return (int64_t)val;
     }
     return -LX_ENOSYS;
+#elif defined(__APPLE__)
+    /* Portable futex emulation via hashed mutex+condvar buckets (handles relative WAIT and absolute WAIT_BITSET). */
+    enum { FB_N = 256 };
+    static pthread_mutex_t fb_mu[FB_N];
+    static pthread_cond_t fb_cv[FB_N];
+    static volatile int fb_init = 0;
+    if (!__atomic_load_n(&fb_init, __ATOMIC_ACQUIRE)) {
+        static pthread_mutex_t init_mu = PTHREAD_MUTEX_INITIALIZER;
+        pthread_mutex_lock(&init_mu);
+        if (!fb_init) {
+            for (int i = 0; i < FB_N; i++) { pthread_mutex_init(&fb_mu[i], NULL); pthread_cond_init(&fb_cv[i], NULL); }
+            __atomic_store_n(&fb_init, 1, __ATOMIC_RELEASE);
+        }
+        pthread_mutex_unlock(&init_mu);
+    }
+    unsigned b = (unsigned)((uaddr >> 2) * 2654435761u) & (FB_N - 1);
+    if (cmd == 0 || cmd == 9) {                           /* WAIT (relative) / WAIT_BITSET (absolute) */
+        struct timespec dl; int has_to = 0;
+        if (timeout) {
+            int64_t sec = (int64_t)ld64(timeout), nsec = (int64_t)ld64(timeout + 8);
+            struct timespec rt; clock_gettime(CLOCK_REALTIME, &rt);
+            if (cmd == 0) {                               /* relative duration */
+                int64_t ns = (int64_t)rt.tv_nsec + nsec;
+                dl.tv_sec = rt.tv_sec + (time_t)sec + (time_t)(ns / 1000000000ll);
+                dl.tv_nsec = (long)(ns % 1000000000ll);
+                if (dl.tv_nsec < 0) { dl.tv_sec--; dl.tv_nsec += 1000000000L; }
+            } else if (op & 0x100) {                      /* FUTEX_CLOCK_REALTIME: already CLOCK_REALTIME */
+                dl.tv_sec = (time_t)sec; dl.tv_nsec = (long)nsec;
+            } else {                                      /* WAIT_BITSET CLOCK_MONOTONIC -> CLOCK_REALTIME */
+                struct timespec mt; clock_gettime(CLOCK_MONOTONIC, &mt);
+                int64_t d = (sec - (int64_t)mt.tv_sec) * 1000000000ll + (nsec - (int64_t)mt.tv_nsec);
+                int64_t t = (int64_t)rt.tv_sec * 1000000000ll + (int64_t)rt.tv_nsec + (d > 0 ? d : 0);
+                dl.tv_sec = (time_t)(t / 1000000000ll); dl.tv_nsec = (long)(t % 1000000000ll);
+            }
+            has_to = 1;
+        }
+        pthread_mutex_lock(&fb_mu[b]);
+        if (__atomic_load_n((uint32_t *)HP(uaddr), __ATOMIC_SEQ_CST) != val) { pthread_mutex_unlock(&fb_mu[b]); return -LX_EAGAIN; }
+        int r = has_to ? pthread_cond_timedwait(&fb_cv[b], &fb_mu[b], &dl) : pthread_cond_wait(&fb_cv[b], &fb_mu[b]);
+        pthread_mutex_unlock(&fb_mu[b]);
+        return r == ETIMEDOUT ? -LX_ETIMEDOUT : 0;
+    }
+    if (cmd == 1 || cmd == 10) {                          /* WAKE / WAKE_BITSET */
+        pthread_mutex_lock(&fb_mu[b]);
+        pthread_cond_broadcast(&fb_cv[b]);                /* broadcast: bucket may be shared by other addresses */
+        pthread_mutex_unlock(&fb_mu[b]);
+        return (int64_t)val;
+    }
+    return -LX_ENOSYS;
 #else
     if (cmd == 0 || cmd == 9 || cmd == 1 || cmd == 10) {
         struct timespec ts, *tp = NULL;
@@ -54,7 +107,12 @@ static int64_t via(Ctx *c, void (*f)(Ctx *), uint64_t a0, uint64_t a1, uint64_t 
     Ctx t = *c; t.x[0] = a0; t.x[1] = a1; t.x[2] = a2; t.x[3] = a3;
     errno = 0; f(&t);
     int64_t r = (int64_t)t.x[0];
+#ifdef __APPLE__
+    /* shims_io already writes Linux errno numbers into errno; do not double-map Darwin numbers */
+    if (r == -1) return -(int64_t)(errno ? errno : 1);
+#else
     if (r == -1) return -(int64_t)rt_lx_errno(errno ? errno : 1);
+#endif
     return r;
 }
 #define VIA(f, a, b, d, e) via(c, f, (a), (b), (d), (e))

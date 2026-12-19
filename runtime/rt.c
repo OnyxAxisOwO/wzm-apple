@@ -1265,6 +1265,42 @@ __asm__(
     "  movq 48(%rdi), %r12\n  movq 56(%rdi), %r13\n  movq 64(%rdi), %r14\n  movq 72(%rdi), %r15\n"
     "  ldmxcsr 80(%rdi)\n  fldcw 84(%rdi)\n"
     "  movq 16(%rdi), %rsp\n  jmpq *24(%rdi)\n.size rt_hlongjmp, .-rt_hlongjmp\n.popsection\n");
+#elif defined(__APPLE__) && defined(__aarch64__)
+/* macOS ARM64 setjmp/longjmp without unwinding (see rt.h). Buffer: 0 x29, 1 x30, 2 sp, 3..12 x19..x28, 13..20 d8..d15.
+ * x18 is reserved by Darwin and never touched. */
+__asm__(
+    ".section __TEXT,__text,regular,pure_instructions\n"
+    ".globl _rt_hsetjmp\n.p2align 2\n_rt_hsetjmp:\n"
+    "  stp x29, x30, [x0, #0]\n"
+    "  mov x9, sp\n"
+    "  stp x9, x19, [x0, #16]\n"
+    "  stp x20, x21, [x0, #32]\n"
+    "  stp x22, x23, [x0, #48]\n"
+    "  stp x24, x25, [x0, #64]\n"
+    "  stp x26, x27, [x0, #80]\n"
+    "  str x28, [x0, #96]\n"
+    "  stp d8, d9, [x0, #104]\n"
+    "  stp d10, d11, [x0, #120]\n"
+    "  stp d12, d13, [x0, #136]\n"
+    "  stp d14, d15, [x0, #152]\n"
+    "  mov w0, #0\n"
+    "  ret\n"
+    ".globl _rt_hlongjmp\n.p2align 2\n_rt_hlongjmp:\n"
+    "  ldp x29, x30, [x0, #0]\n"
+    "  ldp x9, x19, [x0, #16]\n"
+    "  mov sp, x9\n"
+    "  ldp x20, x21, [x0, #32]\n"
+    "  ldp x22, x23, [x0, #48]\n"
+    "  ldp x24, x25, [x0, #64]\n"
+    "  ldp x26, x27, [x0, #80]\n"
+    "  ldr x28, [x0, #96]\n"
+    "  ldp d8, d9, [x0, #104]\n"
+    "  ldp d10, d11, [x0, #120]\n"
+    "  ldp d12, d13, [x0, #136]\n"
+    "  ldp d14, d15, [x0, #152]\n"
+    "  cmp w1, #0\n"
+    "  csinc w0, w1, wzr, ne\n"
+    "  ret\n");
 #endif
 #define JMP_MAGIC 0x524543534a4d5021ull
 RtJmp *rt_setjmp_prepare(Ctx *c, uint64_t gbuf) {
@@ -1559,10 +1595,46 @@ void rt_install_crash_reporter(void) {
 }
 #else
 #include <signal.h>
+#ifdef __APPLE__
+#include <sys/ucontext.h>
+static int rt_keep_going_on_drm_fault;
+#else
 #include <ucontext.h>
+#endif
 static void crash_sig(int sig, siginfo_t *si, void *uc_) {
     ucontext_t *uc = uc_; uint64_t pc = 0;
-#if defined(__x86_64__)
+#if defined(__APPLE__) && defined(__aarch64__)
+    pc = uc && uc->uc_mcontext ? (uint64_t)uc->uc_mcontext->__ss.__pc : 0;
+    {
+        extern __thread int rt_prot_active; extern __thread void *rt_prot_jb[32];
+        if (rt_keep_going_on_drm_fault && rt_prot_active && uc && uc->uc_mcontext) {
+            static volatile int nabort;
+            if (nabort < 40) { nabort++;
+                fprintf(stderr, "[drm] fault (sig %d accessing %#llx) in %s -> aborting its call\n",
+                        sig, (unsigned long long)(uintptr_t)si->si_addr, rt_locate(pc));
+                fflush(stderr);
+            }
+            uc->uc_mcontext->__ss.__pc = (uint64_t)(uintptr_t)rt_hlongjmp;
+            uc->uc_mcontext->__ss.__x[0] = (uint64_t)(uintptr_t)rt_prot_jb;
+            uc->uc_mcontext->__ss.__x[1] = 2;
+            return;
+        }
+        extern __thread volatile int rt_zone_active; extern __thread void *rt_zone_jb[32];
+        if (rt_zone_active && !rt_prot_active && (sig == SIGSEGV || sig == SIGBUS) && uc && uc->uc_mcontext) {
+            static volatile int zn;
+            if (zn < 8) { zn++;
+                fprintf(stderr, "[zonesurvive] fault (sig %d accessing %#llx) in %s -> aborting this zone load, continuing\n",
+                        sig, (unsigned long long)(uintptr_t)si->si_addr, rt_locate(pc));
+                fflush(stderr);
+            }
+            rt_zone_active = 0;
+            uc->uc_mcontext->__ss.__pc = (uint64_t)(uintptr_t)rt_hlongjmp;
+            uc->uc_mcontext->__ss.__x[0] = (uint64_t)(uintptr_t)rt_zone_jb;
+            uc->uc_mcontext->__ss.__x[1] = 1;
+            return;
+        }
+    }
+#elif defined(__x86_64__)
     pc = (uint64_t)uc->uc_mcontext.gregs[16];          /* REG_RIP in the x86-64 Linux ABI */
 #elif defined(__aarch64__)
     pc = (uint64_t)uc->uc_mcontext.pc;
@@ -1572,8 +1644,17 @@ static void crash_sig(int sig, siginfo_t *si, void *uc_) {
     signal(sig, SIG_DFL); raise(sig);
 }
 void rt_install_crash_reporter(void) {
+#ifdef __APPLE__
+    const char *da = getenv("WZM_DRM_ABORT");
+    rt_keep_going_on_drm_fault = getenv("WZM_NO_EXIT") && !(da && !strcmp(da, "0")) ? 1 : 0;
+#endif
     struct sigaction sa; memset(&sa, 0, sizeof sa); sa.sa_sigaction = crash_sig; sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
-    static uint8_t altstack[1 << 16]; stack_t ss = { altstack, 0, sizeof altstack }; sigaltstack(&ss, NULL);
+#ifdef __APPLE__
+    static uint8_t altstack[1 << 18];
+#else
+    static uint8_t altstack[1 << 16];
+#endif
+    stack_t ss = { altstack, 0, sizeof altstack }; sigaltstack(&ss, NULL);
     sigaction(SIGSEGV, &sa, NULL); sigaction(SIGILL, &sa, NULL); sigaction(SIGFPE, &sa, NULL); sigaction(SIGBUS, &sa, NULL);
 }
 #endif
@@ -1837,6 +1918,8 @@ static __attribute__((noinline)) int rt_fn_hook_slow(Ctx *c, uint64_t off) {   /
             if (!(c->x[0] & 1)) {
 #ifdef _WIN32
                 YieldProcessor();
+#elif defined(__aarch64__)
+                __asm__ __volatile__("yield" ::: "memory");
 #endif
                 if ((spins & 63) == 63 && rt_now_us() - t0 > 3000) break;
             }

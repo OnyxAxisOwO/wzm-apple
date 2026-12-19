@@ -15,7 +15,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#if WZM_OLDMAPS && (defined(_WIN32) || defined(__linux__))
+#if WZM_OLDMAPS && (defined(_WIN32) || defined(__linux__) || defined(__APPLE__))
 #ifdef _WIN32
 #include <windows.h>
 #include <winhttp.h>

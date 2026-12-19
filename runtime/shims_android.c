@@ -129,7 +129,7 @@ int rt_looper_pump(Ctx *c, int timeout_ms) {
  * APK assets
  * ===================================================================================== */
 typedef struct { char *name; int apk; uint64_t lho, csize, usize; int method; } ZEnt;
-static FILE *apk_f[8]; static char *apk_name[8]; static int napk;
+static FILE *apk_f[64]; static char *apk_name[64]; static int napk;
 static pthread_mutex_t apk_mu = PTHREAD_MUTEX_INITIALIZER;
 static ZEnt *zents; static size_t nz, capz;
 static int assets_ready;
@@ -154,7 +154,7 @@ static uint64_t le64(const uint8_t *p) { return le32(p) | (uint64_t)le32(p + 4) 
 static int zcmp(const void *a, const void *b) { return strcmp(((const ZEnt *)a)->name, ((const ZEnt *)b)->name); }
 
 static void index_apk(const char *path) {
-    if (napk >= 8) return;
+    if (napk >= 64) return;
     FILE *f = fopen(path, "rb");
     if (!f) { fprintf(stderr, "[asset] cannot open %s\n", path); return; }
     uint64_t size = f_size(f);
