@@ -90,6 +90,11 @@ int rt_vk_init(void) {
 #ifdef _WIN32
     vk_lib = (void *)LoadLibraryA("vulkan-1.dll");
 #elif defined(__APPLE__)
+    /* macOS / MoltenVK defaults (overridable via environment):
+     * - maximize concurrent Metal shader/pipeline compilation to cut in-match hitches
+     * - log MoltenVK errors ([mvk-error]) instead of Homebrew MoltenVK's silent default (0) */
+    setenv("MVK_CONFIG_SHOULD_MAXIMIZE_CONCURRENT_COMPILATION", "1", 0);
+    setenv("MVK_CONFIG_LOG_LEVEL", "1", 0);
     if (!getenv("VK_ICD_FILENAMES")) {
         static const char *const icds[] = {
             "/opt/homebrew/etc/vulkan/icd.d/MoltenVK_icd.json",
@@ -428,9 +433,19 @@ static uint32_t pipe_flags(const uint8_t *ci) {
     return f;
 }
 static struct { uint32_t f, zfmt; long long n; } pf_hist[160]; static int pf_nhist;
-/* render pass -> its depth attachment format (which depth buffer a pipeline class draws into: shadow map or scene) */
-static struct { uint64_t rp; uint32_t zfmt; } rp_tab[16384]; static int rp_n; static pthread_mutex_t rp_mu = PTHREAD_MUTEX_INITIALIZER;
+/* render pass -> attachment formats (depth format for pipeline classes + color/depth for pipeline-failure diagnostics) */
+static struct { uint64_t rp; uint32_t zfmt, na; uint32_t cfmt[4]; } rp_tab[16384]; static int rp_n; static pthread_mutex_t rp_mu = PTHREAD_MUTEX_INITIALIZER;
 static uint32_t rp_zfmt(uint64_t rp) { uint32_t f = 0; pthread_mutex_lock(&rp_mu); for (int i = rp_n - 1; i >= 0; i--) if (rp_tab[i].rp == rp) { f = rp_tab[i].zfmt; break; } pthread_mutex_unlock(&rp_mu); return f; }
+static int rp_info_get(uint64_t rp, uint32_t *zfmt, uint32_t *na, uint32_t cfmt[4]) {
+    int ok = 0; pthread_mutex_lock(&rp_mu);
+    for (int i = rp_n - 1; i >= 0; i--) if (rp_tab[i].rp == rp) {
+        if (zfmt) *zfmt = rp_tab[i].zfmt;
+        if (na) *na = rp_tab[i].na;
+        if (cfmt) memcpy(cfmt, rp_tab[i].cfmt, 4 * sizeof(uint32_t));
+        ok = 1; break;
+    }
+    pthread_mutex_unlock(&rp_mu); return ok;
+}
 static uint32_t d24_fmt(uint32_t f); static int r32_on(void);
 static void h_create_render_pass(Ctx *c) {   /* (device, pCreateInfo, pAllocator, pRenderPass); sType 38 = v1, 1000109004 = v2 */
     uint64_t ci0 = A(1), out0 = A(3);
@@ -456,9 +471,17 @@ static void h_create_render_pass(Ctx *c) {   /* (device, pCreateInfo, pAllocator
     for (int i = 0; i < np; i++) st32(patched[i], pold[i]);
     if (c->x[0] != 0) return;
     c->x[1] = ci0; c->x[3] = out0;
-    for (uint32_t i = 0; at && i < na; i++) { uint32_t f = v2 ? ld32(at + 56ull * i + 20) : ld32(at + 36ull * i + 4); if (f >= 124 && f <= 130) zf = f; }
+    uint32_t cfmt[4] = { 0, 0, 0, 0 }, nc = 0;
+    for (uint32_t i = 0; at && i < na; i++) {
+        uint32_t f = v2 ? ld32(at + 56ull * i + 20) : ld32(at + 36ull * i + 4);
+        if (f >= 124 && f <= 130) zf = f;
+        else if (nc < 4) cfmt[nc++] = f;
+    }
     pthread_mutex_lock(&rp_mu);
-    if (rp_n < 16384) { rp_tab[rp_n].rp = ld64(A(3)); rp_tab[rp_n].zfmt = zf; rp_n++; }
+    if (rp_n < 16384) {
+        rp_tab[rp_n].rp = ld64(A(3)); rp_tab[rp_n].zfmt = zf; rp_tab[rp_n].na = nc;
+        memcpy(rp_tab[rp_n].cfmt, cfmt, sizeof cfmt); rp_n++;
+    }
     pthread_mutex_unlock(&rp_mu);
     mbg_rp_note(ld64(A(3)), ci0, v2); mbg_ldr_note(ld64(A(3)), ci0, v2); fx_rp_note(ld64(A(3)), ci0, v2);
 }
@@ -541,7 +564,7 @@ static void bias_tab_put(uint64_t pipe, int on, float c, float cl, float s) {
     while (bias_tab[i].pipe && bias_tab[i].pipe != pipe && n++ < BIAS_TAB) i = (i + 1) & (BIAS_TAB - 1);
     if (n < BIAS_TAB) {
         if (bias_tab[i].pipe == pipe) { bias_tab[i].on = 0; if (on) { bias_tab[i].c = c; bias_tab[i].cl = cl; bias_tab[i].s = s; bias_tab[i].on = on; } }
-        else if (on) { bias_tab[i].c = c; bias_tab[i].cl = cl; bias_tab[i].s = s; bias_tab[i].on = on; __atomic_store_n(&bias_tab[i].pipe, pipe, __ATOMIC_RELEASE); }
+        else if (on) { bias_tab[i].c = c; bias_tab[i].cl = cl; bias_tab[i].s = s; bias_tab[i].on = on; bias_tab[i].pipe = pipe; }
     }
     pthread_mutex_unlock(&bias_tab_mu);
 }
@@ -550,20 +573,45 @@ static void pipe_tab_flags(uint64_t pipe, uint32_t flags, uint32_t zfmt) {   /* 
     pthread_mutex_lock(&bias_tab_mu);
     unsigned i = bias_slot(pipe), n = 0;
     while (bias_tab[i].pipe && bias_tab[i].pipe != pipe && n++ < BIAS_TAB) i = (i + 1) & (BIAS_TAB - 1);
-    if (n < BIAS_TAB) { bias_tab[i].flags = flags; if (bias_tab[i].pipe != pipe) { bias_tab[i].on = 0; __atomic_store_n(&bias_tab[i].pipe, pipe, __ATOMIC_RELEASE); } }
+    if (n < BIAS_TAB) { bias_tab[i].flags = flags; if (bias_tab[i].pipe != pipe) { bias_tab[i].on = 0; bias_tab[i].pipe = pipe; } }
     int j = 0; while (j < pf_nhist && (pf_hist[j].f != flags || pf_hist[j].zfmt != zfmt)) j++;
     if (j == pf_nhist && j < 160) { pf_hist[j].f = flags; pf_hist[j].zfmt = zfmt; pf_nhist++; }
     if (j < 160) pf_hist[j].n++;
     pthread_mutex_unlock(&bias_tab_mu);
 }
-static const BiasEnt *bias_tab_get(uint64_t pipe) {
+/* Backward-shift open-addressing delete (keeps probe chains O(1) without tombstones across long matches). */
+static void bias_tab_del(uint64_t pipe) {
+    if (!pipe) return;
+    pthread_mutex_lock(&bias_tab_mu);
+    unsigned i = bias_slot(pipe), n = 0;
+    while (bias_tab[i].pipe && bias_tab[i].pipe != pipe && n++ < BIAS_TAB) i = (i + 1) & (BIAS_TAB - 1);
+    if (n < BIAS_TAB && bias_tab[i].pipe == pipe) {
+        unsigned hole = i, j = (hole + 1) & (BIAS_TAB - 1);
+        while (bias_tab[j].pipe) {
+            unsigned home = bias_slot(bias_tab[j].pipe);
+            if (((hole - home) & (BIAS_TAB - 1)) < ((j - home) & (BIAS_TAB - 1))) {
+                bias_tab[hole] = bias_tab[j];
+                hole = j;
+            }
+            j = (j + 1) & (BIAS_TAB - 1);
+            if (j == i) break;
+        }
+        memset(&bias_tab[hole], 0, sizeof bias_tab[hole]);
+    }
+    pthread_mutex_unlock(&bias_tab_mu);
+}
+static int bias_tab_get(uint64_t pipe, BiasEnt *out) {
+    if (!pipe) return 0;
+    int found = 0;
+    pthread_mutex_lock(&bias_tab_mu);
     unsigned i = bias_slot(pipe);
     for (unsigned n = 0; n < BIAS_TAB; n++, i = (i + 1) & (BIAS_TAB - 1)) {
-        uint64_t k = __atomic_load_n(&bias_tab[i].pipe, __ATOMIC_ACQUIRE);
-        if (!k) return NULL;
-        if (k == pipe) return &bias_tab[i];
+        uint64_t k = bias_tab[i].pipe;
+        if (!k) break;
+        if (k == pipe) { *out = bias_tab[i]; found = 1; break; }
     }
-    return NULL;
+    pthread_mutex_unlock(&bias_tab_mu);
+    return found;
 }
 static int bias_live(void) {
     static int on = -1;
@@ -606,15 +654,15 @@ static void h_bind_pipeline(Ctx *c) {   /* (commandBuffer, pipelineBindPoint, pi
     if ((uint32_t)c->x[1] == 1) fx_bind_note(c->x[0], c->x[2]);   /* [fsr4] */
     if ((uint32_t)c->x[1] != 0) return;
     trk_graphics_pipe(c->x[0], c->x[2]);
-    const BiasEnt *e = bias_tab_get(c->x[2]);
-    tl_cmd = c->x[0]; tl_pflags = e ? e->flags : 0; tl_pipe = c->x[2];
-    if (!e || !e->on || !bias_live()) return;
+    BiasEnt ent; int have_ent = bias_tab_get(c->x[2], &ent);
+    tl_cmd = c->x[0]; tl_pflags = have_ent ? ent.flags : 0; tl_pipe = c->x[2];
+    if (!have_ent || !ent.on || !bias_live()) return;
     static void (*setb)(uint64_t, float, float, float);
     if (!setb) setb = (void (*)(uint64_t, float, float, float))get_export("vkCmdSetDepthBias");
-    if (e->on == 2) { setb(c->x[0], match_bias(), 0.0f, 0.0f); bias_binds++; return; }
+    if (ent.on == 2) { setb(c->x[0], match_bias(), 0.0f, 0.0f); bias_binds++; return; }
     bias_tune();
-    float sg = e->s < 0 ? -1.0f : e->s > 0 ? 1.0f : e->c < 0 ? -1.0f : 1.0f;
-    setb(c->x[0], e->c * bias_scale() + bias_add_v * sg, clamp_fix(e->cl), e->s * slope_scale_v);
+    float sg = ent.s < 0 ? -1.0f : ent.s > 0 ? 1.0f : ent.c < 0 ? -1.0f : 1.0f;
+    setb(c->x[0], ent.c * bias_scale() + bias_add_v * sg, clamp_fix(ent.cl), ent.s * slope_scale_v);
     bias_binds++;
 }
 static float sbias_min = 1e30f, sbias_max = -1e30f, sslope_min = 1e30f, sslope_max = -1e30f;   /* static pipeline biases */
@@ -967,8 +1015,24 @@ static const char *pmode_name(uint32_t m) {
     default: return "OTHER";
     }
 }
-static void sc_setup(void *dev, uint64_t sc, uint32_t gw, uint32_t gh, uint32_t ww, uint32_t wh, uint32_t fmt, uint32_t usage);
+static void sc_setup(void *dev, uint64_t sc, uint32_t gw, uint32_t gh, uint32_t ww, uint32_t wh, uint32_t fmt, uint32_t real_fmt, uint32_t usage);
 static int scale_on(void) { static int on = -1; if (on < 0) { const char *e = getenv("WZM_SCALE"); on = !(e && !strcmp(e, "0")); } return on; }
+/* macOS CAMetalLayer / MoltenVK only offers BGRA8 (44/50) swapchains, whereas libgame.so hardcodes Display RTs to
+ * R8G8B8A8 (37/43; 0x56890b5=6) and aliases the BGRA drawable with an RGBA8 view, swapping R <-> B across the whole
+ * screen. Handing the game true RGBA8 VSwap images and blitting them to the real BGRA8 swapchain in h_queue_present
+ * fixes 3D, UI, FSR 1, and wzm_shot.flag in one place. WZM_SWAPCHAIN_RGBA_BLIT=0 disables it. */
+static int swapchain_rgba_blit_on(void) {
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("WZM_SWAPCHAIN_RGBA_BLIT");
+#ifdef __APPLE__
+        on = !(e && !strcmp(e, "0"));
+#else
+        on = (e && *e && strcmp(e, "0") != 0);
+#endif
+    }
+    return on;
+}
 static void h_create_swapchain(Ctx *c) {   /* (device, pCreateInfo, pAllocator, pSwapchain) */
     uint8_t ci[104]; memcpy(ci, P(1), 104);
     uint32_t game_w = ((uint32_t *)ci)[11], game_h = ((uint32_t *)ci)[12], game_usage = ((uint32_t *)ci)[14];
@@ -1026,8 +1090,10 @@ static void h_create_swapchain(Ctx *c) {   /* (device, pCreateInfo, pAllocator, 
             fprintf(stderr, "[vk] swapchain: composite alpha %#x -> %#x\n", u[21], ca); u[21] = ca;
         }
         if ((u[14] & ~caps[12]) != 0) { fprintf(stderr, "[vk] swapchain: image usage %#x -> %#x\n", u[14], u[14] & caps[12]); u[14] &= caps[12]; }
-        if (scale_on() && (u[11] != game_w || u[12] != game_h) && (caps[12] & 2)) u[14] |= 2;   /* TRANSFER_DST: we blit the game's frame in */
-        if (caps[12] & 1) u[14] |= 1;                                                          /* TRANSFER_SRC: frame capture (wzm_shot.flag) */
+        int want_scale = scale_on() && (u[11] != game_w || u[12] != game_h);
+        int want_rgba_blit = swapchain_rgba_blit_on() && (u[9] == 44 || u[9] == 50);
+        if ((want_scale || want_rgba_blit) && (caps[12] & 2)) u[14] |= 2;   /* TRANSFER_DST: we blit the game's frame in */
+        if (caps[12] & 1) u[14] |= 1;                                       /* TRANSFER_SRC: frame capture (wzm_shot.flag) */
         if (modes_f) {
             uint32_t n = 16, m[16] = { 0 }; int ok = 0;
             if (modes_f(last_phys, surface, &n, m) < 0) n = 0;
@@ -1068,16 +1134,21 @@ static void h_create_swapchain(Ctx *c) {   /* (device, pCreateInfo, pAllocator, 
             if (w > 0 && h > 0) { fprintf(stderr, "[vk] swapchain: size %ux%u -> %dx%d (window size)\n", u[11], u[12], w, h); u[11] = (uint32_t)w; u[12] = (uint32_t)h; } }
     }
     VkResult r = ((VkResult (*)(void *, void *, void *, void *))ENT()->host)(P(0), ci, NULL, P(3));
-    fprintf(stderr, "[vk] vkCreateSwapchainKHR %ux%u format %u, %u images, present mode %u (%s) -> %d\n",
-            ((uint32_t *)ci)[11], ((uint32_t *)ci)[12], ((uint32_t *)ci)[9], ((uint32_t *)ci)[8],
-            ((uint32_t *)ci)[22], pmode_name(((uint32_t *)ci)[22]), r);
     uint32_t *u2 = (uint32_t *)ci;
-    if (r == 0) { extern void rt_vk_set_render_size(uint32_t, uint32_t); rt_vk_set_render_size(game_w, game_h);
+    uint32_t vgw = game_w ? game_w : u2[11], vgh = game_h ? game_h : u2[12];
+    int scaled = scale_on() && (u2[11] != vgw || u2[12] != vgh) && (u2[14] & 2);
+    int rgba_blit = swapchain_rgba_blit_on() && (u2[9] == 44 || u2[9] == 50) && (u2[14] & 2);
+    int use_vswap = scaled || rgba_blit;
+    uint32_t virt_fmt = rgba_blit ? (u2[9] == 50 ? 43u : 37u) : u2[9];
+    fprintf(stderr, "[vk] vkCreateSwapchainKHR %ux%u format %u%s, %u images, present mode %u (%s) -> %d\n",
+            u2[11], u2[12], u2[9],
+            (r == 0 && rgba_blit) ? (u2[9] == 50 ? " [VSwap RGBA(43) -> BGRA(50)]" : " [VSwap RGBA(37) -> BGRA(44)]") : "",
+            u2[8], u2[22], pmode_name(u2[22]), r);
+    if (r == 0) { extern void rt_vk_set_render_size(uint32_t, uint32_t); rt_vk_set_render_size(vgw, vgh);
         plain_sc = ld64(A(3)); plain_dev = P(0); plain_fmt = u2[9]; plain_w = u2[11]; plain_h = u2[12]; plain_src = (u2[14] & 1) != 0;
-        int scaled = scale_on() && (u2[11] != game_w || u2[12] != game_h) && (u2[14] & 2);
-        pcfg_swapchain_made(scaled ? game_w : u2[11], scaled ? game_h : u2[12], u2[9], u2[22]); }   /* [pcfg] */
-    if (r == 0 && scale_on() && (u2[11] != game_w || u2[12] != game_h) && (u2[14] & 2))
-        sc_setup(P(0), ld64(A(3)), game_w, game_h, u2[11], u2[12], u2[9], game_usage);
+        pcfg_swapchain_made(use_vswap ? vgw : u2[11], use_vswap ? vgh : u2[12], virt_fmt, u2[22]); }   /* [pcfg] */
+    if (r == 0 && use_vswap)
+        sc_setup(P(0), ld64(A(3)), vgw, vgh, u2[11], u2[12], virt_fmt, u2[9], game_usage);
     RET(r);
 }
 
@@ -1097,7 +1168,15 @@ static FmtStat *fstat_get(uint32_t f) {
  * [graphics] depth24_emulation=0 / WZM_D24=0 turns it off. */
 static int d24_on(void) {
     static int on = -1;
-    if (on < 0) { extern int rt_setting_int(const char *, const char *, int); const char *e = getenv("WZM_D24"); on = e ? atoi(e) != 0 : rt_setting_int("graphics", "depth24_emulation", 0) != 0; }
+    if (on < 0) {
+        extern int rt_setting_int(const char *, const char *, int);
+        const char *e = getenv("WZM_D24");
+#ifdef __APPLE__
+        on = e ? atoi(e) != 0 : rt_setting_int("graphics", "depth24_emulation", 1) != 0;
+#else
+        on = e ? atoi(e) != 0 : rt_setting_int("graphics", "depth24_emulation", 0) != 0;
+#endif
+    }
     return on;
 }
 /* Linear-depth precision. The game resolves scene depth into an R16_SFLOAT colour target (with mips) that its
@@ -1107,7 +1186,15 @@ static int d24_on(void) {
  * [graphics] linear_depth32=0 / WZM_LINEAR_DEPTH32=0 turns it off. */
 static int r32_on(void) {
     static int on = -1;
-    if (on < 0) { extern int rt_setting_int(const char *, const char *, int); const char *e = getenv("WZM_LINEAR_DEPTH32"); on = e ? atoi(e) != 0 : rt_setting_int("graphics", "linear_depth32", 0) != 0; }
+    if (on < 0) {
+        extern int rt_setting_int(const char *, const char *, int);
+        const char *e = getenv("WZM_LINEAR_DEPTH32");
+#ifdef __APPLE__
+        on = e ? atoi(e) != 0 : rt_setting_int("graphics", "linear_depth32", 1) != 0;
+#else
+        on = e ? atoi(e) != 0 : rt_setting_int("graphics", "linear_depth32", 0) != 0;
+#endif
+    }
     return on;
 }
 static uint64_t r32_imgs[512]; static int r32_n; static pthread_mutex_t r32_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -3165,7 +3252,7 @@ void rt_astc_report(char *b, size_t n) {
 }
 static void h_get_swapchain_images(Ctx *c); static void h_destroy_swapchain(Ctx *c); static void h_get_device_queue(Ctx *c);
 static void h_get_device_queue2(Ctx *c); static void h_queue_present(Ctx *c);
-static void h_create_pipeline_cache(Ctx *c); static void h_destroy_pipeline_cache(Ctx *c); static void h_create_pipelines(Ctx *c);
+static void h_create_pipeline_cache(Ctx *c); static void h_destroy_pipeline_cache(Ctx *c); static void h_create_pipelines(Ctx *c); static void h_destroy_pipeline(Ctx *c);
 /* ======================= invariant vertex positions =======================
  * The game draws characters in passes that must land on exactly the same depth (a depth-only pass, then material and
  * overlay passes testing EQUAL / LESS_OR_EQUAL against it). Each pass has its own vertex shader; phone compilers happen
@@ -3209,17 +3296,29 @@ static long long spv_modules, spv_patched;
 /* SPIR-V capabilities the game's shader modules declare (diagnostics, wzm_dynstate.flag): a capability the device
  * was not created with (16-bit shader inputs/outputs, ...) makes those shaders undefined on this GPU. */
 static struct { uint32_t cap; long long n; } spv_caps[48]; static int spv_ncaps;
+static pthread_mutex_t spv_cap_mu = PTHREAD_MUTEX_INITIALIZER;
 static void spv_cap_tally(const uint32_t *w, size_t n) {
     if (!w || n < 5 || w[0] != 0x07230203u) return;
     for (size_t i = 5; i < n; ) {
         uint32_t op = w[i] & 0xffff, wc = w[i] >> 16; if (!wc || i + wc > n) break;
         if (op != 17) { if (op != 3 && op != 4 && op != 10 && op != 11) break; i += wc; continue; }   /* capabilities come first */
-        uint32_t cap = w[i + 1]; int j = 0;
-        pthread_mutex_lock(&vk_mu);
-        while (j < spv_ncaps && spv_caps[j].cap != cap) j++;
-        if (j == spv_ncaps && j < 48) { spv_caps[j].cap = cap; spv_ncaps++; }
-        if (j < 48) spv_caps[j].n++;
-        pthread_mutex_unlock(&vk_mu);
+        uint32_t cap = w[i + 1];
+        int cur = __atomic_load_n(&spv_ncaps, __ATOMIC_ACQUIRE), j = 0;
+        while (j < cur && spv_caps[j].cap != cap) j++;
+        if (j < cur) {
+            __atomic_add_fetch(&spv_caps[j].n, 1, __ATOMIC_RELAXED);
+        } else {
+            pthread_mutex_lock(&spv_cap_mu);
+            j = 0; while (j < spv_ncaps && spv_caps[j].cap != cap) j++;
+            if (j == spv_ncaps && j < 48) {
+                spv_caps[j].cap = cap;
+                __atomic_store_n(&spv_caps[j].n, 1, __ATOMIC_RELAXED);
+                __atomic_store_n(&spv_ncaps, spv_ncaps + 1, __ATOMIC_RELEASE);
+            } else if (j < 48) {
+                __atomic_add_fetch(&spv_caps[j].n, 1, __ATOMIC_RELAXED);
+            }
+            pthread_mutex_unlock(&spv_cap_mu);
+        }
         i += wc;
     }
 }
@@ -3233,7 +3332,15 @@ static volatile int dref_op = 6;          /* compare op of the game's comparison
 static long long dref_mods, dref_ops;
 static uint32_t *spv_dref_manual(const uint32_t *w, size_t n, size_t *on) {
     static int enabled = -1;
-    if (enabled < 0) { extern int rt_setting_int(const char *, const char *, int); const char *e = getenv("WZM_SHADOW_COMPARE_FIX"); enabled = e ? atoi(e) != 0 : rt_setting_int("graphics", "shadow_compare_fix", 0) != 0; }
+    if (enabled < 0) {
+        extern int rt_setting_int(const char *, const char *, int);
+        const char *e = getenv("WZM_SHADOW_COMPARE_FIX");
+#ifdef __APPLE__
+        enabled = e ? atoi(e) != 0 : rt_setting_int("graphics", "shadow_compare_fix", 1) != 0;
+#else
+        enabled = e ? atoi(e) != 0 : rt_setting_int("graphics", "shadow_compare_fix", 0) != 0;
+#endif
+    }
     if (!enabled || !w || n < 5 || w[0] != 0x07230203u) return NULL;
     int compute = 0, ndref = 0, nft = 0, nrt = 0; uint32_t f32 = 0, v4 = 0, tbool = 0; size_t first_fn = 0;
     uint32_t ft_id[8], ft_w[8], rt[4];
@@ -3427,6 +3534,403 @@ static uint32_t *spv_vertex_highp(const uint32_t *code, size_t words, size_t *ou
     }
     *outwords = o; return out;
 }
+/* ======================= vertex input format compatibility (MoltenVK / Metal) =======================
+ * Two classes of graphics pipeline creation failures on MoltenVK 1.4.2 / Apple Silicon:
+ * 1) Error Class 2: 23 vertex shaders declare float/half inputs (e.g. loc 2) while some pipelines bind UINT16/UINT8
+ *    vertex formats (e.g. 81 = VK_FORMAT_R16G16_UINT). MoltenVK maps UINT16/UINT8 to MSLShaderVariableFormat::UINT16/UINT8,
+ *    causing SPIRV-Cross CompilerMSL::ensure_correct_input_type() to throw "Vertex attribute type mismatch between host and
+ *    shader". Worse, MoltenVK 1.4.2's SPIRVToMSLConverter::convert() catch block still returns true with empty MSL and
+ *    isUsedByShader=0, poisoning MVKShaderLibraryCache + pipeline_cache.psob so all 336 pipelines using those 23 VS fail
+ *    silently. Remapping mismatched UINT16/UINT8 to USCALED (same MTLVertexFormat, ColorFloat -> OTHER) or SINT cures it.
+ * 2) Error Class 1: 58 = VK_FORMAT_A2R10G10B10_UNORM_PACK32 has no Metal vertex format; 64 = VK_FORMAT_A2B10G10R10_UNORM_PACK32
+ *    maps to MTLVertexFormatUInt1010102Normalized with identical layout except R (.x) <-> B (.z) swapped. We rewrite 58 -> 64
+ *    and swizzle that location's vec4 input (.zyxw) in a temporary VS shader module.
+ * WZM_VTX_FMT_FIX=0 turns this off (default 1 on macOS). */
+static int vtx_fmt_fix_on(void) {
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("WZM_VTX_FMT_FIX");
+#ifdef __APPLE__
+        on = e ? atoi(e) != 0 : 1;
+#else
+        on = e ? atoi(e) != 0 : 0;
+#endif
+    }
+    return on;
+}
+static int vtx_fmt58_unsupported(void) {
+    static int res = -1;
+    int cur = __atomic_load_n(&res, __ATOMIC_ACQUIRE);
+    if (cur >= 0) return cur;
+    if (!last_phys) return 0;
+    void (*fp)(void *, uint32_t, void *) = (void (*)(void *, uint32_t, void *))get_export("vkGetPhysicalDeviceFormatProperties");
+    if (!fp) return 0;
+    uint32_t props[3] = { 0, 0, 0 };
+    fp(last_phys, 58, props);
+    cur = (props[2] & 0x40u) ? 0 : 1;   /* VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT = 0x40 */
+    __atomic_store_n(&res, cur, __ATOMIC_RELEASE);
+    return cur;
+}
+typedef struct {
+    uint64_t mod;
+    uint32_t float_mask;    /* locations with OpTypeFloat (f16/f32/f64) */
+    uint32_t f16_mask;      /* subset of float_mask that are 16-bit half */
+    uint32_t sint16_mask;   /* locations with signed 16-bit int */
+    uint32_t sint8_mask;    /* locations with signed 8-bit int */
+    uint32_t uint_mask;     /* locations with unsigned int */
+    uint32_t sint_mask;     /* locations with signed int */
+    uint32_t vec4_f_mask;   /* locations with vec4 float (format 58 -> 64 swizzle candidates) */
+    uint32_t used_mask;     /* locations loaded/indexed in function bodies */
+    uint8_t  poisoned_cache;/* 1 once a poisoned pipeline_cache hit was recovered for this VS */
+    uint32_t *spv;          /* retained SPIR-V copy ONLY when vec4_f_mask != 0 && fmt 58 unsupported */
+    size_t   spv_words;
+} VsInEnt;
+static VsInEnt *vs_in_tab;
+static size_t vs_in_cap, vs_in_used;
+static pthread_mutex_t vs_in_mu = PTHREAD_MUTEX_INITIALIZER;
+static size_t vs_in_slot(uint64_t mod, size_t cap) { return (size_t)((mod ^ (mod >> 17) ^ (mod >> 33)) & (cap - 1)); }
+static int vs_in_grow_locked(size_t new_cap) {
+    VsInEnt *nt = calloc(new_cap, sizeof *nt);
+    if (!nt) return 0;
+    for (size_t i = 0; i < vs_in_cap; i++) {
+        if (!vs_in_tab[i].mod) continue;
+        size_t s = vs_in_slot(vs_in_tab[i].mod, new_cap);
+        while (nt[s].mod) s = (s + 1) & (new_cap - 1);
+        nt[s] = vs_in_tab[i];
+    }
+    free(vs_in_tab);
+    vs_in_tab = nt;
+    vs_in_cap = new_cap;
+    return 1;
+}
+static int spv_scan_vs_inputs(const uint32_t *w, size_t n, VsInEnt *out) {
+    memset(out, 0, sizeof *out);
+    if (!w || n < 5 || w[0] != 0x07230203u) return 0;
+    uint32_t bound = w[3];
+    if (!bound || bound > (1u << 20)) return 0;
+    int is_vertex = 0;
+    size_t first_fn = n;
+    for (size_t i = 5; i < n; ) {
+        uint32_t wc = w[i] >> 16, op = w[i] & 0xffff;
+        if (!wc || i + wc > n) return 0;
+        if (op == 15 && wc >= 2 && w[i + 1] == 0) is_vertex = 1;   /* OpEntryPoint Vertex */
+        else if (op == 54) { first_fn = i; break; }                /* OpFunction */
+        i += wc;
+    }
+    if (!is_vertex) return 0;
+    uint8_t st_tinfo[4096];
+    uint8_t *tinfo = bound <= sizeof st_tinfo ? st_tinfo : calloc(bound, 1);
+    if (!tinfo) return 0;
+    if (tinfo == st_tinfo) memset(st_tinfo, 0, bound);
+    struct { uint32_t id, loc; } locs[128]; int nlocs = 0;
+    uint32_t builtins[64]; int nbuiltins = 0;
+    struct { uint32_t ptr, pt; } in_ptrs[64]; int nin_ptrs = 0;
+    struct { uint32_t id, loc; } in_vars[32]; int nin_vars = 0;
+    for (size_t i = 5; i < first_fn; ) {
+        uint32_t wc = w[i] >> 16, op = w[i] & 0xffff;
+        if (op == 71 && wc >= 4) {
+            if (w[i + 2] == 30 && w[i + 3] < 32 && nlocs < 128) { locs[nlocs].id = w[i + 1]; locs[nlocs++].loc = w[i + 3]; }
+            else if (w[i + 2] == 11 && nbuiltins < 64) { builtins[nbuiltins++] = w[i + 1]; }
+        } else if (op == 22 && wc >= 3 && w[i + 1] < bound) {      /* OpTypeFloat */
+            uint8_t k = (w[i + 2] == 16) ? 2u : 1u;
+            tinfo[w[i + 1]] = (uint8_t)(k | (1u << 3));
+        } else if (op == 21 && wc >= 4 && w[i + 1] < bound) {      /* OpTypeInt */
+            uint32_t width = w[i + 2], sgn = w[i + 3];
+            uint8_t k = !sgn ? 6u : (width == 16 ? 4u : (width == 8 ? 5u : 3u));
+            tinfo[w[i + 1]] = (uint8_t)(k | (1u << 3));
+        } else if (op == 23 && wc >= 4 && w[i + 1] < bound && w[i + 2] < bound) { /* OpTypeVector */
+            uint8_t k = tinfo[w[i + 2]] & 7u;
+            uint32_t cnt = w[i + 3] <= 4 ? w[i + 3] : 0u;
+            tinfo[w[i + 1]] = (uint8_t)(k | (cnt << 3));
+        } else if (op == 24 && wc >= 4 && w[i + 1] < bound && w[i + 2] < bound) { /* OpTypeMatrix */
+            uint8_t col = tinfo[w[i + 2]] & 0x3fu;
+            uint32_t cols = (w[i + 3] >= 2 && w[i + 3] <= 4) ? (w[i + 3] - 1u) : 0u;
+            tinfo[w[i + 1]] = (uint8_t)(col | (cols << 6));
+        } else if (op == 28 && wc >= 4 && w[i + 1] < bound && w[i + 2] < bound) { /* OpTypeArray */
+            tinfo[w[i + 1]] = tinfo[w[i + 2]];
+        } else if (op == 32 && wc >= 4 && w[i + 2] == 1 && w[i + 3] < bound) {    /* OpTypePointer Input */
+            if (nin_ptrs < 64) { in_ptrs[nin_ptrs].ptr = w[i + 1]; in_ptrs[nin_ptrs++].pt = w[i + 3]; }
+        } else if (op == 59 && wc >= 4 && w[i + 3] == 1) {                        /* OpVariable Input */
+            uint32_t ptr_t = w[i + 1], vid = w[i + 2];
+            int is_bi = 0; for (int b = 0; b < nbuiltins; b++) if (builtins[b] == vid) { is_bi = 1; break; }
+            if (!is_bi) {
+                uint32_t loc = 0xffffffffu;
+                for (int l = 0; l < nlocs; l++) if (locs[l].id == vid) { loc = locs[l].loc; break; }
+                uint32_t pt = 0;
+                for (int p = 0; p < nin_ptrs; p++) if (in_ptrs[p].ptr == ptr_t) { pt = in_ptrs[p].pt; break; }
+                if (loc < 32 && pt && pt < bound) {
+                    uint8_t ti = tinfo[pt];
+                    uint32_t kind = ti & 7u, vlen = (ti >> 3) & 7u, nslots = ((ti >> 6) & 3u) + 1u;
+                    for (uint32_t s = 0; s < nslots && loc + s < 32; s++) {
+                        uint32_t bit = 1u << (loc + s);
+                        if (kind == 1 || kind == 2) out->float_mask |= bit;
+                        if (kind == 2) out->f16_mask |= bit;
+                        if (kind == 4) { out->sint16_mask |= bit; out->sint_mask |= bit; }
+                        if (kind == 5) { out->sint8_mask |= bit; out->sint_mask |= bit; }
+                        if (kind == 3) out->sint_mask |= bit;
+                        if (kind == 6) out->uint_mask |= bit;
+                        if ((kind == 1 || kind == 2) && vlen == 4 && nslots == 1) out->vec4_f_mask |= bit;
+                    }
+                    if (nin_vars < 32) { in_vars[nin_vars].id = vid; in_vars[nin_vars++].loc = loc; }
+                }
+            }
+        }
+        i += wc;
+    }
+    if (nin_vars > 0) {
+        for (size_t i = first_fn; i < n; ) {
+            uint32_t wc = w[i] >> 16, op = w[i] & 0xffff;
+            if (!wc || i + wc > n) break;
+            if ((op == 61 && wc >= 4) || ((op == 65 || op == 66) && wc >= 5) || (op == 83 && wc >= 4)) {
+                uint32_t ref = w[i + 3];
+                for (int v = 0; v < nin_vars; v++) if (in_vars[v].id == ref) { out->used_mask |= (1u << in_vars[v].loc); break; }
+            }
+            i += wc;
+        }
+    }
+    if (tinfo != st_tinfo) free(tinfo);
+    return 1;
+}
+static void vs_in_register(uint64_t mod, const uint32_t *w, size_t n) {
+    VsInEnt ent;
+    if (!spv_scan_vs_inputs(w, n, &ent)) return;
+    ent.mod = mod;
+    if (ent.vec4_f_mask && vtx_fmt58_unsupported()) {
+        ent.spv = malloc(n * 4);
+        if (ent.spv) { memcpy(ent.spv, w, n * 4); ent.spv_words = n; }
+    }
+    pthread_mutex_lock(&vs_in_mu);
+    if (!vs_in_cap && !vs_in_grow_locked(4096)) { pthread_mutex_unlock(&vs_in_mu); free(ent.spv); return; }
+    if ((vs_in_used + 1) * 10 >= vs_in_cap * 7) vs_in_grow_locked(vs_in_cap * 2);
+    size_t s = vs_in_slot(mod, vs_in_cap), probes = 0;
+    while (vs_in_tab[s].mod && vs_in_tab[s].mod != mod && probes++ < vs_in_cap) s = (s + 1) & (vs_in_cap - 1);
+    if (probes < vs_in_cap) {
+        if (vs_in_tab[s].mod == mod) free(vs_in_tab[s].spv);
+        else vs_in_used++;
+        vs_in_tab[s] = ent;
+        ent.spv = NULL;
+    }
+    pthread_mutex_unlock(&vs_in_mu);
+    free(ent.spv);
+}
+static void vs_in_del(uint64_t mod) {
+    if (!mod) return;
+    uint32_t *to_free = NULL;
+    pthread_mutex_lock(&vs_in_mu);
+    if (vs_in_cap) {
+        size_t i = vs_in_slot(mod, vs_in_cap), probes = 0;
+        while (vs_in_tab[i].mod && vs_in_tab[i].mod != mod && probes++ < vs_in_cap) i = (i + 1) & (vs_in_cap - 1);
+        if (probes < vs_in_cap && vs_in_tab[i].mod == mod) {
+            to_free = vs_in_tab[i].spv;
+            vs_in_used--;
+            size_t hole = i, j = (i + 1) & (vs_in_cap - 1);
+            while (vs_in_tab[j].mod) {
+                size_t home = vs_in_slot(vs_in_tab[j].mod, vs_in_cap);
+                if (((j - home) & (vs_in_cap - 1)) >= ((j - hole) & (vs_in_cap - 1))) {
+                    vs_in_tab[hole] = vs_in_tab[j];
+                    hole = j;
+                }
+                j = (j + 1) & (vs_in_cap - 1);
+            }
+            memset(&vs_in_tab[hole], 0, sizeof vs_in_tab[hole]);
+        }
+    }
+    pthread_mutex_unlock(&vs_in_mu);
+    free(to_free);
+}
+static int vs_in_get(uint64_t mod, VsInEnt *out, int copy_spv) {
+    memset(out, 0, sizeof *out);
+    if (!mod) return 0;
+    int found = 0;
+    pthread_mutex_lock(&vs_in_mu);
+    if (vs_in_cap) {
+        size_t i = vs_in_slot(mod, vs_in_cap), probes = 0;
+        while (vs_in_tab[i].mod && probes++ < vs_in_cap) {
+            if (vs_in_tab[i].mod == mod) {
+                *out = vs_in_tab[i];
+                out->spv = NULL; out->spv_words = 0;
+                if (copy_spv && vs_in_tab[i].spv && vs_in_tab[i].spv_words) {
+                    out->spv = malloc(vs_in_tab[i].spv_words * 4);
+                    if (out->spv) { memcpy(out->spv, vs_in_tab[i].spv, vs_in_tab[i].spv_words * 4); out->spv_words = vs_in_tab[i].spv_words; }
+                }
+                found = 1;
+                break;
+            }
+            i = (i + 1) & (vs_in_cap - 1);
+        }
+    }
+    pthread_mutex_unlock(&vs_in_mu);
+    return found;
+}
+static void vs_in_mark_poisoned(uint64_t mod) {
+    if (!mod) return;
+    pthread_mutex_lock(&vs_in_mu);
+    if (vs_in_cap) {
+        size_t i = vs_in_slot(mod, vs_in_cap), probes = 0;
+        while (vs_in_tab[i].mod && probes++ < vs_in_cap) {
+            if (vs_in_tab[i].mod == mod) { vs_in_tab[i].poisoned_cache = 1; break; }
+            i = (i + 1) & (vs_in_cap - 1);
+        }
+    }
+    pthread_mutex_unlock(&vs_in_mu);
+}
+static uint32_t *spv_swizzle_vtx_rb(const uint32_t *w, size_t n, uint32_t loc_mask, size_t *out_words, int *out_ops) {
+    if (!w || n < 5 || w[0] != 0x07230203u || !loc_mask) return NULL;
+    uint32_t bound0 = w[3], bound = bound0;
+    if (!bound0 || bound0 > (1u << 20)) return NULL;
+    size_t first_fn = n;
+    for (size_t i = 5; i < n; ) {
+        uint32_t wc = w[i] >> 16, op = w[i] & 0xffff;
+        if (!wc || i + wc > n) return NULL;
+        if (op == 54) { first_fn = i; break; }
+        i += wc;
+    }
+    if (first_fn >= n) return NULL;
+    uint8_t st_fl[4096];
+    uint8_t *fl = bound0 <= sizeof st_fl ? st_fl : calloc(bound0, 1);
+    if (!fl) return NULL;
+    if (fl == st_fl) memset(st_fl, 0, bound0);
+    /* fl bits: 1=OpTypeFloat, 2=vec4 float, 4=OpTypeInt */
+    uint32_t match_loc_ids[32]; int nmatch = 0;
+    uint32_t builtins[64]; int nbi = 0;
+    struct { uint32_t ptr, pt; } in_ptrs[64]; int nin_ptrs = 0;
+    uint32_t tvars[32]; int ntvars = 0;
+    struct { uint32_t id, ty, val; } iconsts[64]; int niconsts = 0;
+    for (size_t i = 5; i < first_fn; ) {
+        uint32_t wc = w[i] >> 16, op = w[i] & 0xffff;
+        if (op == 71 && wc >= 4) {
+            if (w[i + 2] == 30 && w[i + 3] < 32 && (loc_mask & (1u << w[i + 3])) && nmatch < 32) match_loc_ids[nmatch++] = w[i + 1];
+            else if (w[i + 2] == 11 && nbi < 64) builtins[nbi++] = w[i + 1];
+        } else if (op == 22 && wc >= 3 && w[i + 1] < bound0) {
+            fl[w[i + 1]] |= 1u;
+        } else if (op == 23 && wc >= 4 && w[i + 1] < bound0 && w[i + 2] < bound0) {
+            if ((fl[w[i + 2]] & 1u) && w[i + 3] == 4) fl[w[i + 1]] |= 2u;
+        } else if (op == 21 && wc >= 4 && w[i + 1] < bound0) {
+            fl[w[i + 1]] |= 4u;
+        } else if (op == 43 && wc == 4 && w[i + 1] < bound0 && (fl[w[i + 1]] & 4u)) {
+            if ((w[i + 3] == 0 || w[i + 3] == 2) && niconsts < 64) {
+                iconsts[niconsts].id = w[i + 2]; iconsts[niconsts].ty = w[i + 1]; iconsts[niconsts++].val = w[i + 3];
+            }
+        } else if (op == 32 && wc >= 4 && w[i + 2] == 1 && w[i + 3] < bound0) {
+            if (nin_ptrs < 64) { in_ptrs[nin_ptrs].ptr = w[i + 1]; in_ptrs[nin_ptrs++].pt = w[i + 3]; }
+        } else if (op == 59 && wc >= 4 && w[i + 3] == 1) {
+            uint32_t ptr_t = w[i + 1], vid = w[i + 2];
+            int ok = 0; for (int m = 0; m < nmatch; m++) if (match_loc_ids[m] == vid) { ok = 1; break; }
+            for (int b = 0; ok && b < nbi; b++) if (builtins[b] == vid) ok = 0;
+            if (ok) {
+                uint32_t pt = 0; for (int p = 0; p < nin_ptrs; p++) if (in_ptrs[p].ptr == ptr_t) { pt = in_ptrs[p].pt; break; }
+                if (pt && pt < bound0 && (fl[pt] & 2u) && ntvars < 32) tvars[ntvars++] = vid;
+            }
+        }
+        i += wc;
+    }
+    if (!ntvars) { if (fl != st_fl) free(fl); return NULL; }
+    size_t n_loads = 0, n_ac = 0;
+    struct { uint32_t ty, val, cid; } need_c[8]; int nneed_c = 0;
+    for (size_t i = first_fn; i < n; ) {
+        uint32_t wc = w[i] >> 16, op = w[i] & 0xffff;
+        if (!wc || i + wc > n) { if (fl != st_fl) free(fl); return NULL; }
+        if (op == 61 && wc >= 4 && w[i + 1] < bound0 && (fl[w[i + 1]] & 2u)) {
+            uint32_t ptr = w[i + 3];
+            for (int v = 0; v < ntvars; v++) if (tvars[v] == ptr) { n_loads++; break; }
+        } else if ((op == 65 || op == 66) && wc >= 5) {
+            uint32_t base = w[i + 3], idx0 = w[i + 4];
+            int hit = 0; for (int v = 0; v < ntvars; v++) if (tvars[v] == base) { hit = 1; break; }
+            if (hit) {
+                for (int c_i = 0; c_i < niconsts; c_i++) {
+                    if (iconsts[c_i].id == idx0) {
+                        uint32_t want = iconsts[c_i].val == 0 ? 2u : 0u;
+                        uint32_t ty = iconsts[c_i].ty;
+                        int have = 0;
+                        for (int j = 0; j < niconsts; j++) if (iconsts[j].ty == ty && iconsts[j].val == want) { have = 1; break; }
+                        for (int j = 0; !have && j < nneed_c; j++) if (need_c[j].ty == ty && need_c[j].val == want) { have = 1; break; }
+                        if (!have && nneed_c < 8) { need_c[nneed_c].ty = ty; need_c[nneed_c].val = want; need_c[nneed_c++].cid = 0; }
+                        n_ac++;
+                        break;
+                    }
+                }
+            }
+        }
+        i += wc;
+    }
+    if (!n_loads && !n_ac) { if (fl != st_fl) free(fl); return NULL; }
+    for (int j = 0; j < nneed_c; j++) need_c[j].cid = bound++;
+    size_t cap = n + n_loads * 9 + (size_t)nneed_c * 4 + 8;
+    uint32_t *out = malloc(cap * 4);
+    if (!out) { if (fl != st_fl) free(fl); return NULL; }
+    memcpy(out, w, first_fn * 4);
+    size_t m = first_fn;
+    for (int j = 0; j < nneed_c; j++) {
+        out[m++] = (4u << 16) | 43u; out[m++] = need_c[j].ty; out[m++] = need_c[j].cid; out[m++] = need_c[j].val;
+    }
+    int ops = 0;
+    for (size_t i = first_fn; i < n; ) {
+        uint32_t wc = w[i] >> 16, op = w[i] & 0xffff;
+        if (op == 61 && wc >= 4 && w[i + 1] < bound0 && (fl[w[i + 1]] & 2u)) {
+            int hit = 0; for (int v = 0; v < ntvars; v++) if (tvars[v] == w[i + 3]) { hit = 1; break; }
+            if (hit) {
+                uint32_t tmp = bound++;
+                memcpy(out + m, w + i, wc * 4);
+                out[m + 2] = tmp;
+                m += wc;
+                out[m++] = (9u << 16) | 79u;   /* OpVectorShuffle */
+                out[m++] = w[i + 1]; out[m++] = w[i + 2]; out[m++] = tmp; out[m++] = tmp;
+                out[m++] = 2u; out[m++] = 1u; out[m++] = 0u; out[m++] = 3u;   /* .zyxw (R<->B) */
+                ops++; i += wc; continue;
+            }
+        } else if ((op == 65 || op == 66) && wc >= 5) {
+            int hit = 0; for (int v = 0; v < ntvars; v++) if (tvars[v] == w[i + 3]) { hit = 1; break; }
+            if (hit) {
+                uint32_t repl = 0;
+                for (int c_i = 0; c_i < niconsts; c_i++) {
+                    if (iconsts[c_i].id == w[i + 4]) {
+                        uint32_t want = iconsts[c_i].val == 0 ? 2u : 0u, ty = iconsts[c_i].ty;
+                        for (int j = 0; j < niconsts; j++) if (iconsts[j].ty == ty && iconsts[j].val == want) { repl = iconsts[j].id; break; }
+                        for (int j = 0; !repl && j < nneed_c; j++) if (need_c[j].ty == ty && need_c[j].val == want) { repl = need_c[j].cid; break; }
+                        break;
+                    }
+                }
+                if (repl) {
+                    memcpy(out + m, w + i, wc * 4);
+                    out[m + 4] = repl;
+                    m += wc; ops++; i += wc; continue;
+                }
+            }
+        }
+        memcpy(out + m, w + i, wc * 4); m += wc; i += wc;
+    }
+    if (fl != st_fl) free(fl);
+    out[3] = bound;
+    *out_words = m;
+    if (out_ops) *out_ops = ops;
+    return out;
+}
+static uint32_t vtx_fmt_remap_mismatch(uint32_t fmt, uint32_t loc, const VsInEnt *vs, const char **why) {
+    if (!vs || loc >= 32) return fmt;
+    uint32_t bit = 1u << loc;
+    int is_flt = (vs->float_mask & bit) != 0;
+    int is_s16 = (vs->sint16_mask & bit) != 0;
+    int is_s8  = (vs->sint8_mask & bit) != 0;
+    /* UINT16 formats -> MoltenVK sets MSLShaderVariableFormat::UINT16 (2) */
+    switch (fmt) {
+    case 74: /* R16_UINT */          if (is_flt) { *why = (vs->f16_mask & bit) ? "f16" : "f32"; return 72; } if (is_s16 || is_s8) { *why = is_s16 ? "i16" : "i8"; return 75; } break;
+    case 81: /* R16G16_UINT */       if (is_flt) { *why = (vs->f16_mask & bit) ? "f16" : "f32"; return 79; } if (is_s16 || is_s8) { *why = is_s16 ? "i16" : "i8"; return 82; } break;
+    case 88: /* R16G16B16_UINT */    if (is_flt) { *why = (vs->f16_mask & bit) ? "f16" : "f32"; return 86; } if (is_s16 || is_s8) { *why = is_s16 ? "i16" : "i8"; return 89; } break;
+    case 95: /* R16G16B16A16_UINT */ if (is_flt) { *why = (vs->f16_mask & bit) ? "f16" : "f32"; return 93; } if (is_s16 || is_s8) { *why = is_s16 ? "i16" : "i8"; return 96; } break;
+    /* UINT8 formats -> MoltenVK sets MSLShaderVariableFormat::UINT8 (1) */
+    case 13: /* R8_UINT */           if (is_flt) { *why = (vs->f16_mask & bit) ? "f16" : "f32"; return 11; } if (is_s8) { *why = "i8"; return 14; } break;
+    case 20: /* R8G8_UINT */         if (is_flt) { *why = (vs->f16_mask & bit) ? "f16" : "f32"; return 18; } if (is_s8) { *why = "i8"; return 21; } break;
+    case 27: /* R8G8B8_UINT */       if (is_flt) { *why = (vs->f16_mask & bit) ? "f16" : "f32"; return 25; } if (is_s8) { *why = "i8"; return 28; } break;
+    case 41: /* R8G8B8A8_UINT */     if (is_flt) { *why = (vs->f16_mask & bit) ? "f16" : "f32"; return 39; } if (is_s8) { *why = "i8"; return 42; } break;
+    case 55: /* A8B8G8R8_UINT_PACK32 */ if (is_flt) { *why = (vs->f16_mask & bit) ? "f16" : "f32"; return 53; } if (is_s8) { *why = "i8"; return 56; } break;
+    default: break;
+    }
+    return fmt;
+}
+static void h_destroy_shader_module(Ctx *c) {   /* (device, shaderModule, pAllocator) */
+    vs_in_del(A(1));
+    ((void (*)(void *, uint64_t, void *))ENT()->host)(P(0), A(1), NULL);
+}
 static void h_create_shader_module(Ctx *c) {   /* (device, VkShaderModuleCreateInfo*: codeSize 24, pCode 32; pAllocator, pModule) */
     static int on = -1; if (on < 0) { const char *e = getenv("WZM_INVARIANT_POSITION"); on = e ? strcmp(e, "0") != 0 : atoi(rt_setting("graphics", "invariant_position", "1")) != 0; }
     uint8_t ci[40]; memcpy(ci, P(1), 40);
@@ -3454,6 +3958,13 @@ static void h_create_shader_module(Ctx *c) {   /* (device, VkShaderModuleCreateI
         static int nw = 0; if (nw++ < 5) fprintf(stderr, "[vk] shader module with invariant position rejected (%d): using the original\n", r);
         r = ((VkResult (*)(void *, void *, void *, void *))ENT()->host)(P(0), P(1), NULL, P(3)); free(patched); patched = NULL;
     }
+    if (r == 0 && vtx_fmt_fix_on() && P(3)) {
+        const uint8_t *used_ci = patched ? ci : (const uint8_t *)P(1);
+        const uint32_t *final_code = (const uint32_t *)(uintptr_t)*(const uint64_t *)(used_ci + 32);
+        size_t final_words = (size_t)(*(const uint64_t *)(used_ci + 24) / 4);
+        uint64_t mod = ld64(A(3));
+        if (mod && final_code && final_words >= 5) vs_in_register(mod, final_code, final_words);
+    }
     free(patched);
     __atomic_add_fetch(&spv_modules, 1, __ATOMIC_RELAXED); if (ow && r == 0 && !was_dref) __atomic_add_fetch(&spv_patched, 1, __ATOMIC_RELAXED);
     if (spv_patched == 1 && ow) fprintf(stderr, "[vk] vertex shaders get an invariant gl_Position (identical depth in every pass)\n");
@@ -3475,12 +3986,12 @@ static void (*astc_handler(const char *name))(Ctx *) {
     static const struct { const char *n; void (*h)(Ctx *); } P2[] = {      /* presentation (scaling, frame counter) */
         {"vkGetSwapchainImagesKHR", h_get_swapchain_images}, {"vkDestroySwapchainKHR", h_destroy_swapchain},
         {"vkGetDeviceQueue", h_get_device_queue}, {"vkGetDeviceQueue2", h_get_device_queue2}, {"vkQueuePresentKHR", h_queue_present},
-        {"vkCreateShaderModule", h_create_shader_module},
+        {"vkCreateShaderModule", h_create_shader_module}, {"vkDestroyShaderModule", h_destroy_shader_module},
         {"vkCmdSetViewport", h_set_viewport}, {"vkCmdSetScissor", h_set_scissor}, {"vkCreateFramebuffer", h_create_framebuffer},
         {"vkCmdPipelineBarrier2", h_pipeline_barrier2}, {"vkCmdPipelineBarrier2KHR", h_pipeline_barrier2},
         {"vkGetPhysicalDeviceProperties2", h_get_phys_props2}, {"vkGetPhysicalDeviceProperties2KHR", h_get_phys_props2},
         {"vkCreatePipelineCache", h_create_pipeline_cache}, {"vkDestroyPipelineCache", h_destroy_pipeline_cache},
-        {"vkCreateGraphicsPipelines", h_create_pipelines}, {"vkCreateComputePipelines", h_create_pipelines},
+        {"vkCreateGraphicsPipelines", h_create_pipelines}, {"vkCreateComputePipelines", h_create_pipelines}, {"vkDestroyPipeline", h_destroy_pipeline},
         {"vkCmdDispatch", h_fx_dispatch},   /* [fsr4] */
         {NULL, NULL} };
     for (int i = 0; P2[i].n; i++) if (!strcmp(P2[i].n, name)) return P2[i].h;
@@ -3497,7 +4008,7 @@ static void (*astc_handler(const char *name))(Ctx *) {
  * WZM_SCALE=0 turns this off. vkQueuePresentKHR also counts frames for the FPS display (rt_vk_frame_stats). */
 #define SC_MAX 8
 typedef struct {
-    uint64_t sc; void *dev; uint32_t gw, gh, ww, wh, fmt, n;
+    uint64_t sc; void *dev; uint32_t gw, gh, ww, wh, fmt, real_fmt, n;
     uint64_t real[SC_MAX], virt[SC_MAX], vmem[SC_MAX];
     uint64_t pool; void *cmd[SC_MAX]; uint64_t sem[SC_MAX], fence[SC_MAX]; uint32_t family; int ready;
     /* FSR 1 upscaling (EASU + RCAS compute passes) instead of the linear blit */
@@ -3682,17 +4193,19 @@ static void fsr_record(VSwap *v, void *cmd, uint32_t i) {
     barrier(cmd, v->virt[i], 0x20, 0, 5, 1000001002, 0x800, 0x2000);              /* game frame back to PRESENT_SRC for the game */
     barrier(cmd, v->real[i], 0x1000, 0, 7, 1000001002, 0x1000, 0x2000);           /* TRANSFER_DST -> PRESENT_SRC */
 }
-static void sc_setup(void *dev, uint64_t sc, uint32_t gw, uint32_t gh, uint32_t ww, uint32_t wh, uint32_t fmt, uint32_t usage) {
+static void sc_setup(void *dev, uint64_t sc, uint32_t gw, uint32_t gh, uint32_t ww, uint32_t wh, uint32_t fmt, uint32_t real_fmt, uint32_t usage) {
     if (!ww || !wh || !gw || !gh) return;              /* minimised window: nothing to scale */
     VSwap *v = calloc(1, sizeof *v);
-    v->sc = sc; v->dev = dev; v->gw = gw; v->gh = gh; v->ww = ww; v->wh = wh; v->fmt = fmt;
+    v->sc = sc; v->dev = dev; v->gw = gw; v->gh = gh; v->ww = ww; v->wh = wh; v->fmt = fmt; v->real_fmt = real_fmt;
     typedef VkResult (*PFN_GSI)(void *, uint64_t, uint32_t *, uint64_t *);
     uint32_t n = SC_MAX; if (((PFN_GSI)VKF("vkGetSwapchainImagesKHR"))(dev, sc, &n, v->real) < 0 || !n) { free(v); return; }
     v->n = n;
     for (uint32_t i = 0; i < n; i++) {
         /* VkImageCreateInfo (88 bytes) */
         uint8_t ii[88]; memset(ii, 0, sizeof ii);
-        *(int32_t *)ii = 14; *(uint32_t *)(ii + 20) = 1; *(uint32_t *)(ii + 24) = fmt;
+        *(int32_t *)ii = 14;
+        if (fmt == 37 || fmt == 43) *(uint32_t *)(ii + 16) = 0x8u;   /* VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT: allow 37 (UNORM) and 43 (SRGB) views */
+        *(uint32_t *)(ii + 20) = 1; *(uint32_t *)(ii + 24) = fmt;
         *(uint32_t *)(ii + 28) = gw; *(uint32_t *)(ii + 32) = gh; *(uint32_t *)(ii + 36) = 1; *(uint32_t *)(ii + 40) = 1; *(uint32_t *)(ii + 44) = 1;
         *(uint32_t *)(ii + 48) = 1; *(uint32_t *)(ii + 52) = 0; *(uint32_t *)(ii + 56) = usage | 1 | 4;   /* + TRANSFER_SRC + SAMPLED (FSR, which can be switched on live) */
         if (((VkResult (*)(void *, void *, void *, uint64_t *))VKF("vkCreateImage"))(dev, ii, NULL, &v->virt[i]) != 0) { fprintf(stderr, "[vk] scaled present: image failed\n"); free(v); return; }
@@ -3713,7 +4226,11 @@ static void sc_setup(void *dev, uint64_t sc, uint32_t gw, uint32_t gh, uint32_t 
     if (slot >= 0) vswaps[slot] = v;
     pthread_mutex_unlock(&vk_mu);
     touch_sx = (float)gw / (float)ww; touch_sy = (float)gh / (float)wh;
-    fprintf(stderr, "[vk] scaled present: the game renders %ux%u, shown scaled to the %ux%u window (%u images)\n", gw, gh, ww, wh, n);
+    if (fmt != real_fmt)
+        fprintf(stderr, "[vk] scaled present: the game renders %ux%u RGBA(%u), blitted %s%ux%u BGRA(%u) (%u images)\n",
+                gw, gh, fmt, (gw == ww && gh == wh) ? "1:1 to " : "scaled to ", ww, wh, real_fmt, n);
+    else
+        fprintf(stderr, "[vk] scaled present: the game renders %ux%u, shown scaled to the %ux%u window (%u images)\n", gw, gh, ww, wh, n);
 }
 static void sc_destroy(VSwap *v) {
     void *dev = v->dev;
@@ -3956,7 +4473,8 @@ static void h_queue_present(Ctx *c) {   /* (queue, pPresentInfo) */
         *(uint32_t *)r = 1; *(uint32_t *)(r + 12) = 1; *(int32_t *)(r + 28) = (int32_t)v->gw; *(int32_t *)(r + 32) = (int32_t)v->gh; *(int32_t *)(r + 36) = 1;
         *(uint32_t *)(r + 40) = 1; *(uint32_t *)(r + 52) = 1; *(int32_t *)(r + 56) = lb[0]; *(int32_t *)(r + 60) = lb[1];
         *(int32_t *)(r + 68) = lb[2]; *(int32_t *)(r + 72) = lb[3]; *(int32_t *)(r + 76) = 1;
-        ((void (*)(void *, uint64_t, uint32_t, uint64_t, uint32_t, uint32_t, void *, uint32_t))VKF("vkCmdBlitImage"))(cmd, v->virt[i], 6, v->real[i], 7, 1, r, 1 /* LINEAR */);
+        uint32_t blit_filt = (v->gw == v->ww && v->gh == v->wh && !bars) ? 0u /* NEAREST: 1:1 */ : 1u /* LINEAR */;
+        ((void (*)(void *, uint64_t, uint32_t, uint64_t, uint32_t, uint32_t, void *, uint32_t))VKF("vkCmdBlitImage"))(cmd, v->virt[i], 6, v->real[i], 7, 1, r, blit_filt);
         barrier(cmd, v->virt[i], 0x800, 0, 6, 1000001002, 0x1000, 0x2000);         /* back to PRESENT_SRC for the game */
         barrier(cmd, v->real[i], 0x1000, 0, 7, 1000001002, 0x1000, 0x2000);        /* TRANSFER_DST -> PRESENT_SRC */
     recorded:
@@ -4005,7 +4523,8 @@ static void h_queue_present(Ctx *c) {   /* (queue, pPresentInfo) */
  * (drivers check the header -- GPU, driver version -- and ignore data that does not fit). WZM_PIPELINE_CACHE=0 off. */
 static uint64_t g_pcache; static void *g_pcache_dev;
 static uint64_t game_caches[16]; static int ngame_caches;
-static long long pl_count; static double pl_secs; static size_t pc_loaded;
+static long long pl_count, pl_failed; static double pl_secs; static size_t pc_loaded;
+static pthread_mutex_t pl_stat_mu = PTHREAD_MUTEX_INITIALIZER;
 static int pcache_on(void) { static int on = -1; if (on < 0) { const char *e = getenv("WZM_PIPELINE_CACHE"); on = e ? strcmp(e, "0") != 0 : atoi(rt_setting("graphics", "pipeline_cache", "1")) != 0; } return on; }
 static uint64_t pcache_get(void *dev) {   /* vk_mu held */
     if (g_pcache || !pcache_on() || !dev) return g_pcache;
@@ -4023,10 +4542,12 @@ static uint64_t pcache_get(void *dev) {   /* vk_mu held */
 }
 void rt_pcache_save(void) {
     /* nothing new since the last save: skip (reading the whole cache back holds vk_mu, which the render thread needs) */
-    static long long saved_pl = -1; if (pl_count == saved_pl) return;
+    static long long saved_pl = -1;
+    long long cur_pl = __atomic_load_n(&pl_count, __ATOMIC_RELAXED);
+    if (cur_pl == saved_pl) return;
     pthread_mutex_lock(&vk_mu);
     if (!g_pcache) { pthread_mutex_unlock(&vk_mu); return; }
-    saved_pl = pl_count;
+    saved_pl = cur_pl;
     /* the game's own pipeline cache (VkPipelineCache with its own saved data) is persisted by the game itself */
     size_t n = 0; void *data = NULL;
     typedef VkResult (*PFN_GD)(void *, uint64_t, size_t *, void *);
@@ -4121,7 +4642,7 @@ static long long pl_bias_static, pl_bias_dynamic;
  * but never set has undefined values (the depth bias was one). wzm_dynstate.flag writes the tally to the log. */
 static struct { uint32_t st; long long n; } dyn_hist[64]; static int dyn_nhist; static long long dyn_pipes;
 static void dyn_tally(const uint8_t *cis, uint32_t n) {
-    pthread_mutex_lock(&fr_mu);
+    pthread_mutex_lock(&pl_stat_mu);
     for (uint32_t k = 0; k < n; k++) {
         const uint8_t *ds = (const uint8_t *)(uintptr_t)*(const uint64_t *)(cis + 144ull * k + 96); dyn_pipes++;
         if (!ds) continue;
@@ -4132,29 +4653,38 @@ static void dyn_tally(const uint8_t *cis, uint32_t n) {
             dyn_hist[j].n++;
         }
     }
-    pthread_mutex_unlock(&fr_mu);
+    pthread_mutex_unlock(&pl_stat_mu);
 }
 void rt_dynstate_report(void) {
-    pthread_mutex_lock(&fr_mu);
+    pthread_mutex_lock(&pl_stat_mu);
     fprintf(stderr, "[dynstate] %lld graphics pipelines; declared dynamic states (state: pipelines):", dyn_pipes);
     for (int j = 0; j < dyn_nhist; j++) fprintf(stderr, " %u:%lld", dyn_hist[j].st, dyn_hist[j].n);
     fprintf(stderr, "\n");
     fprintf(stderr, "[dynstate] static depth biases (constant/clamp/slope: pipelines):");
     for (int j = 0; j < nbias_kinds; j++) fprintf(stderr, " %g/%g/%g:%lld", bias_kinds[j].c, bias_kinds[j].cl, bias_kinds[j].s, bias_kinds[j].n);
     fprintf(stderr, "; scale %g; depth-match tolerance %g on %lld pipelines\n", bias_scale(), match_bias(), pl_match);
+    pthread_mutex_unlock(&pl_stat_mu);
+    pthread_mutex_lock(&bias_tab_mu);
     fprintf(stderr, "[dynstate] pipeline classes (flags: pipelines; 1 a2c, 2 blend, 4 bias, 8*cmp op, 64 depth test, 128 depth write, 256 stencil, 512 no colour, 1024 msaa, 2048 cull none):");
     for (int j = 0; j < pf_nhist; j++) fprintf(stderr, " %#x@%u:%lld", pf_hist[j].f & ~PF_KNOWN, pf_hist[j].zfmt, pf_hist[j].n);
     fprintf(stderr, "; skipped draws %lld\n", skipped_draws);
-    pthread_mutex_unlock(&fr_mu);
-    pthread_mutex_lock(&vk_mu);
+    pthread_mutex_unlock(&bias_tab_mu);
+    pthread_mutex_lock(&spv_cap_mu);
     fprintf(stderr, "[dynstate] SPIR-V capabilities (capability: modules):");
-    for (int j = 0; j < spv_ncaps; j++) fprintf(stderr, " %u:%lld", spv_caps[j].cap, spv_caps[j].n);
+    for (int j = 0; j < spv_ncaps; j++) fprintf(stderr, " %u:%lld", spv_caps[j].cap, __atomic_load_n(&spv_caps[j].n, __ATOMIC_RELAXED));
     fprintf(stderr, "\n");
+    pthread_mutex_unlock(&spv_cap_mu);
+    pthread_mutex_lock(&vk_mu);
     for (int k = 0; k < VK_HASH; k++) for (VkEnt *e = vk_tab[k]; e; e = e->next)
         if (!strncmp(e->name, "vkCmdSet", 8)) fprintf(stderr, "[dynstate] %s: %lld calls\n", e->name, e->kind == K_DEPTHBIAS ? bias_calls : e->calls);
     pthread_mutex_unlock(&vk_mu); fflush(stderr);
 }
+static void h_destroy_pipeline(Ctx *c) {   /* (device, pipeline, pAllocator) */
+    bias_tab_del(A(1));
+    ((void (*)(void *, uint64_t, void *))ENT()->host)(P(0), A(1), NULL);
+}
 
+static long long pl_vtx_remapped, pl_vtx_fmt58, pl_cache_recovered, pl_cache_bypassed;
 static void h_create_pipelines(Ctx *c) {   /* (device, cache, count, pCreateInfos, pAllocator, pPipelines) */
     vtx_formats_check((const uint8_t *)P(3), (uint32_t)A(2));
     /* Depth bias of graphics pipelines: the game's biases are static pipeline state (VK_DYNAMIC_STATE_DEPTH_BIAS = 3 is
@@ -4164,13 +4694,22 @@ static void h_create_pipelines(Ctx *c) {   /* (device, cache, count, pCreateInfo
      * game never calls vkCmdSetFragmentShadingRateKHR, so the rate is undefined. Dropping it from the dynamic list
      * gives the pipeline default of 1x1 (WZM_STATIC_SHADING_RATE=0 keeps it dynamic). */
     static int fsr_on = -1; if (fsr_on < 0) { const char *e = getenv("WZM_STATIC_SHADING_RATE"); fsr_on = e ? strcmp(e, "0") != 0 : atoi(rt_setting("graphics", "static_shading_rate", "1")) != 0; }
-    uint32_t npl = (uint32_t)A(2); uint8_t *cis = NULL, *rs = NULL, *dss = NULL, *zss = NULL; uint32_t *dyn_lists = NULL;
+    int vfix_on = vtx_fmt_fix_on();
+    uint32_t npl = (uint32_t)A(2); uint8_t *cis = NULL, *rs = NULL, *dss = NULL, *zss = NULL, *vis = NULL; uint32_t *dyn_lists = NULL;
+    uint8_t **vattrs = NULL, **stages_arr = NULL; uint64_t *tmp_mods = NULL;
+    uint64_t vs_mods_st[8]; uint64_t *vs_mods = NULL;
+    int force_no_cache = 0;
     int live = bias_live(), gfx = npl && *(const int32_t *)P(3) == 28;
     BiasEnt *li = live && gfx ? calloc(npl, sizeof *li) : NULL;
     float mb = match_bias(); int mb_on = mb != 0;   /* [brpolish] not "|| live": with tolerance 0 the EQUAL colour passes stay EQUAL, else alpha-cut foliage (Verdansk grass) is shaded as whole cards */
-    if (npl && *(const int32_t *)P(3) == 28) dyn_tally((const uint8_t *)P(3), npl);
-    if (npl && *(const int32_t *)P(3) == 28) {
+    if (gfx) dyn_tally((const uint8_t *)P(3), npl);
+    if (gfx) {
+        if (vfix_on) {
+            if (npl <= 8) { memset(vs_mods_st, 0, sizeof vs_mods_st); vs_mods = vs_mods_st; }
+            else vs_mods = calloc(npl, sizeof *vs_mods);
+        }
         float sc = bias_scale();
+        int fmt58_bad = vfix_on ? vtx_fmt58_unsupported() : 0;
         for (uint32_t k = 0; k < npl; k++) {
             const uint8_t *ci = (const uint8_t *)P(3) + 144ull * k;
             const uint8_t *r = (const uint8_t *)(uintptr_t)*(const uint64_t *)(ci + 64);
@@ -4181,12 +4720,12 @@ static void h_create_pipelines(Ctx *c) {   /* (device, cache, count, pCreateInfo
             int has_bias = r && *(const uint32_t *)(r + 40);                       /* depthBiasEnable */
             if (has_bias) {
                 float bc = *(const float *)(r + 44), bs = *(const float *)(r + 52);
-                pthread_mutex_lock(&fr_mu);
+                pthread_mutex_lock(&pl_stat_mu);
                 if (dyn) pl_bias_dynamic++; else { pl_bias_static++; if (bc < sbias_min) sbias_min = bc; if (bc > sbias_max) sbias_max = bc; if (bs < sslope_min) sslope_min = bs; if (bs > sslope_max) sslope_max = bs; }
                 int j = 0; while (j < nbias_kinds && (bias_kinds[j].c != bc || bias_kinds[j].s != bs)) j++;
                 if (j == nbias_kinds && j < 16 && !dyn) { bias_kinds[j].c = bc; bias_kinds[j].s = bs; bias_kinds[j].cl = *(const float *)(r + 48); nbias_kinds++; }
                 if (j < 16 && !dyn) bias_kinds[j].n++;
-                pthread_mutex_unlock(&fr_mu);
+                pthread_mutex_unlock(&pl_stat_mu);
             }
             int strip_fsr = dfsr && fsr_on && fsr_calls == 0;
             const uint8_t *zs = (const uint8_t *)(uintptr_t)*(const uint64_t *)(ci + 80);
@@ -4196,7 +4735,43 @@ static void h_create_pipelines(Ctx *c) {   /* (device, cache, count, pCreateInfo
             if (mk_dyn && !match) { li[k].on = 1; li[k].c = *(const float *)(r + 44); li[k].cl = *(const float *)(r + 48); li[k].s = *(const float *)(r + 52); }
             if (mk_dyn && match) li[k].on = 2;
             int scale = has_bias && !dyn && sc != 1.0f && !mk_dyn;
-            if (!strip_fsr && !scale && !mk_dyn && !match) continue;
+            /* Vertex format compatibility check (Class 2 UINT16/UINT8 mismatch + Class 1 format 58 -> 64) */
+            uint64_t vs_mod = 0; int vs_stage_idx = -1;
+            uint32_t nstages = *(const uint32_t *)(ci + 20);
+            const uint8_t *stgs = (const uint8_t *)(uintptr_t)*(const uint64_t *)(ci + 24);
+            VsInEnt vs_ent; int have_vs = 0;
+            const uint8_t *vi = (const uint8_t *)(uintptr_t)*(const uint64_t *)(ci + 32);
+            int vtx_fix_any = 0; uint32_t loc58_mask = 0;
+            if (vfix_on && stgs && nstages) {
+                for (uint32_t si = 0; si < nstages; si++) {
+                    if (*(const uint32_t *)(stgs + 48ull * si + 20) == 1u) {   /* VK_SHADER_STAGE_VERTEX_BIT */
+                        vs_mod = *(const uint64_t *)(stgs + 48ull * si + 24);
+                        vs_stage_idx = (int)si;
+                        break;
+                    }
+                }
+                if (vs_mods) vs_mods[k] = vs_mod;
+                if (vs_mod) {
+                    have_vs = vs_in_get(vs_mod, &vs_ent, 0);
+                    if (have_vs && vs_ent.poisoned_cache) force_no_cache = 1;
+                }
+                if (vi) {
+                    uint32_t na = *(const uint32_t *)(vi + 32);
+                    const uint8_t *at = (const uint8_t *)(uintptr_t)*(const uint64_t *)(vi + 40);
+                    for (uint32_t a = 0; at && a < na; a++) {
+                        uint32_t loc = *(const uint32_t *)(at + 16ull * a);
+                        uint32_t fmt = *(const uint32_t *)(at + 16ull * a + 8);
+                        if (fmt == 58 && fmt58_bad) {
+                            vtx_fix_any = 1;
+                            if (loc < 32) loc58_mask |= (1u << loc);
+                        } else if (have_vs) {
+                            const char *why = NULL;
+                            if (vtx_fmt_remap_mismatch(fmt, loc, &vs_ent, &why) != fmt) vtx_fix_any = 1;
+                        }
+                    }
+                }
+            }
+            if (!strip_fsr && !scale && !mk_dyn && !match && !vtx_fix_any) continue;
             if (!cis) { cis = malloc(144ull * npl); memcpy(cis, P(3), 144ull * npl); rs = malloc(64ull * npl); dss = malloc(32ull * npl); zss = malloc(104ull * npl); dyn_lists = malloc(64ull * 4 * npl); }
             if (scale) {
                 memcpy(rs + 64ull * k, r, 64); *(float *)(rs + 64ull * k + 44) *= sc;
@@ -4207,7 +4782,7 @@ static void h_create_pipelines(Ctx *c) {   /* (device, cache, count, pCreateInfo
                 *(uint64_t *)(cis + 144ull * k + 64) = (uint64_t)(uintptr_t)(rs + 64ull * k);
                 memcpy(zss + 104ull * k, zs, 104); *(uint32_t *)(zss + 104ull * k + 28) = 6;      /* VK_COMPARE_OP_GREATER_OR_EQUAL */
                 *(uint64_t *)(cis + 144ull * k + 80) = (uint64_t)(uintptr_t)(zss + 104ull * k);
-                pthread_mutex_lock(&fr_mu); if (!pl_match++) fprintf(stderr, "[vk] depth-match tolerance: EQUAL / GREATER_OR_EQUAL tests without depth write get a bias of %g steps\n", mb); pthread_mutex_unlock(&fr_mu);
+                pthread_mutex_lock(&pl_stat_mu); if (!pl_match++) fprintf(stderr, "[vk] depth-match tolerance: EQUAL / GREATER_OR_EQUAL tests without depth write get a bias of %g steps\n", mb); pthread_mutex_unlock(&pl_stat_mu);
             }
             if (strip_fsr || mk_dyn) {
                 uint32_t *nl = dyn_lists + 64ull * k, m = 0;
@@ -4217,13 +4792,117 @@ static void h_create_pipelines(Ctx *c) {   /* (device, cache, count, pCreateInfo
                 *(uint64_t *)(cis + 144ull * k + 96) = (uint64_t)(uintptr_t)(dss + 32ull * k);
                 static int said2; if (strip_fsr && !said2++) fprintf(stderr, "[vk] pipelines with a never-set dynamic fragment shading rate get the static rate 1x1\n");
             }
+            if (vtx_fix_any && vi) {
+                uint32_t na = *(const uint32_t *)(vi + 32);
+                const uint8_t *at = (const uint8_t *)(uintptr_t)*(const uint64_t *)(vi + 40);
+                if (!vis) { vis = malloc(48ull * npl); vattrs = calloc(npl, sizeof *vattrs); }
+                if (vis && vattrs && na && at) {
+                    memcpy(vis + 48ull * k, vi, 48);
+                    vattrs[k] = malloc(16ull * na);
+                    if (vattrs[k]) {
+                        memcpy(vattrs[k], at, 16ull * na);
+                        for (uint32_t a = 0; a < na; a++) {
+                            uint32_t loc = *(const uint32_t *)(vattrs[k] + 16ull * a);
+                            uint32_t fmt = *(const uint32_t *)(vattrs[k] + 16ull * a + 8);
+                            if (fmt == 58 && fmt58_bad) {
+                                *(uint32_t *)(vattrs[k] + 16ull * a + 8) = 64u;
+                                __atomic_add_fetch(&pl_vtx_fmt58, 1, __ATOMIC_RELAXED);
+                            } else if (have_vs) {
+                                const char *why = NULL;
+                                uint32_t nf = vtx_fmt_remap_mismatch(fmt, loc, &vs_ent, &why);
+                                if (nf != fmt) {
+                                    *(uint32_t *)(vattrs[k] + 16ull * a + 8) = nf;
+                                    long long cnt = __atomic_add_fetch(&pl_vtx_remapped, 1, __ATOMIC_RELAXED);
+                                    if (cnt <= 25 || cnt == 100 || cnt == 500) {
+                                        int used = (loc < 32 && (vs_ent.used_mask & (1u << loc))) ? 1 : 0;
+                                        fprintf(stderr, "[vk] vertex format compat #%lld: loc=%u fmt %u -> %u (VS expects %s, used=%d)\n",
+                                                cnt, loc, fmt, nf, why ? why : "?", used);
+                                        fflush(stderr);
+                                    }
+                                }
+                            }
+                        }
+                        *(uint64_t *)(vis + 48ull * k + 40) = (uint64_t)(uintptr_t)vattrs[k];
+                        *(uint64_t *)(cis + 144ull * k + 32) = (uint64_t)(uintptr_t)(vis + 48ull * k);
+                    }
+                }
+                if (loc58_mask && vs_mod && vs_stage_idx >= 0) {
+                    VsInEnt vs_spv;
+                    if (vs_in_get(vs_mod, &vs_spv, 1) && vs_spv.spv) {
+                        size_t sw_words = 0; int sw_ops = 0;
+                        uint32_t *sw = spv_swizzle_vtx_rb(vs_spv.spv, vs_spv.spv_words, loc58_mask, &sw_words, &sw_ops);
+                        free(vs_spv.spv);
+                        if (sw) {
+                            uint8_t smci[40]; memset(smci, 0, sizeof smci);
+                            *(int32_t *)smci = 16;   /* VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO */
+                            *(uint64_t *)(smci + 24) = sw_words * 4;
+                            *(uint64_t *)(smci + 32) = (uint64_t)(uintptr_t)sw;
+                            uint64_t tmod = 0;
+                            VkResult sr = ((VkResult (*)(void *, void *, void *, uint64_t *))VKF("vkCreateShaderModule"))(P(0), smci, NULL, &tmod);
+                            free(sw);
+                            if (sr == 0 && tmod) {
+                                if (!stages_arr) { stages_arr = calloc(npl, sizeof *stages_arr); tmp_mods = calloc(npl, sizeof *tmp_mods); }
+                                if (stages_arr && tmp_mods) {
+                                    stages_arr[k] = malloc(48ull * nstages);
+                                    if (stages_arr[k]) {
+                                        memcpy(stages_arr[k], stgs, 48ull * nstages);
+                                        *(uint64_t *)(stages_arr[k] + 48ull * (uint32_t)vs_stage_idx + 24) = tmod;
+                                        *(uint64_t *)(cis + 144ull * k + 24) = (uint64_t)(uintptr_t)stages_arr[k];
+                                        tmp_mods[k] = tmod;
+                                        static long long sw_log = 0;
+                                        long long sn = __atomic_add_fetch(&sw_log, 1, __ATOMIC_RELAXED);
+                                        if (sn <= 10) {
+                                            fprintf(stderr, "[vk] vertex format 58 -> 64 compat #%lld: loc_mask=0x%x VS .zyxw swizzle (%d ops)\n", sn, loc58_mask, sw_ops);
+                                            fflush(stderr);
+                                        }
+                                    } else {
+                                        ((void (*)(void *, uint64_t, void *))VKF("vkDestroyShaderModule"))(P(0), tmod, NULL);
+                                    }
+                                } else {
+                                    ((void (*)(void *, uint64_t, void *))VKF("vkDestroyShaderModule"))(P(0), tmod, NULL);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
     uint64_t cache = A(1);
     if (!cache) { pthread_mutex_lock(&vk_mu); cache = pcache_get(P(0)); pthread_mutex_unlock(&vk_mu); }
+    uint64_t use_cache = (gfx && vfix_on && force_no_cache) ? 0 : cache;
+    if (gfx && vfix_on && force_no_cache && cache) __atomic_add_fetch(&pl_cache_bypassed, npl, __ATOMIC_RELAXED);
+    if (gfx && vfix_on && use_cache && npl > 0) memset(P(5), 0, 8ull * npl);
     double t0 = mono();
-    VkResult r = ((VkResult (*)(void *, uint64_t, uint32_t, void *, void *, void *))ENT()->host)(P(0), cache, npl, cis ? (void *)cis : P(3), NULL, P(5));
+    VkResult r = ((VkResult (*)(void *, uint64_t, uint32_t, void *, void *, void *))ENT()->host)(P(0), use_cache, npl, cis ? (void *)cis : P(3), NULL, P(5));
     double dt = mono() - t0;
+    if (gfx && vfix_on && r == -3 && use_cache != 0) {
+        /* Self-healing for pre-existing poisoned pipeline_cache.psob entries: retry once with VK_NULL_HANDLE */
+        void (*dp)(void *, uint64_t, void *) = (void (*)(void *, uint64_t, void *))VKF("vkDestroyPipeline");
+        for (uint32_t k = 0; k < npl; k++) {
+            uint64_t ph = ld64(A(5) + 8ull * k);
+            if (ph && dp) dp(P(0), ph, NULL);
+            st64(A(5) + 8ull * k, 0);
+        }
+        double t1 = mono();
+        VkResult r2 = ((VkResult (*)(void *, uint64_t, uint32_t, void *, void *, void *))ENT()->host)(P(0), 0, npl, cis ? (void *)cis : P(3), NULL, P(5));
+        dt += mono() - t1;
+        if (r2 == 0) {
+            r = 0;
+            for (uint32_t k = 0; k < npl; k++) if (vs_mods && vs_mods[k]) vs_in_mark_poisoned(vs_mods[k]);
+            long long rn = __atomic_add_fetch(&pl_cache_recovered, npl, __ATOMIC_RELAXED);
+            if (rn <= 5 || rn == 10 || rn == 23 || rn == 50 || rn == 100 || (rn % 250 == 0)) {
+                fprintf(stderr, "[pcache] recovered %lld graphics pipeline(s) from poisoned pipeline_cache via cache bypass\n", rn);
+                fflush(stderr);
+            }
+        } else {
+            r = r2;
+        }
+    }
+    if (tmp_mods) {
+        void (*dsm)(void *, uint64_t, void *) = (void (*)(void *, uint64_t, void *))VKF("vkDestroyShaderModule");
+        for (uint32_t k = 0; k < npl; k++) if (tmp_mods[k] && dsm) dsm(P(0), tmp_mods[k], NULL);
+    }
     if (r == 0 && npl && *(const int32_t *)P(3) == 29) for (uint32_t k = 0; k < npl; k++) fx_pipe_note(ld64(A(5) + 8ull * k), *(const char *const *)((const uint8_t *)P(3) + 96ull * k + 56));   /* [fsr4] */
     if (r == 0 && npl && dt_sub() && *(const int32_t *)P(3) == 29) for (uint32_t k = 0; k < npl; k++) dt_note_pipe(ld64(A(5) + 8ull * k), *(const char *const *)((const uint8_t *)P(3) + 96ull * k + 56));
     if (gfx && r == 0) for (uint32_t k = 0; k < npl; k++) {   /* a reused handle must not keep an old pipeline's bias */
@@ -4233,13 +4912,86 @@ static void h_create_pipelines(Ctx *c) {   /* (device, cache, count, pCreateInfo
           pipe_tab_flags(h, pipe_flags(ci), zf); }
         if (li && li[k].on) bias_tab_put(h, li[k].on, li[k].c, li[k].cl, li[k].s); else bias_tab_put(h, 0, 0, 0, 0);
     }
+    if (r != 0) {
+        static long long fail_log_n = 0;
+        long long fn = __atomic_add_fetch(&fail_log_n, 1, __ATOMIC_RELAXED);
+        if (fn <= 40 || fn % 5000 == 0) {
+            if (gfx) {
+                const uint8_t *ci0 = (const uint8_t *)(cis ? (void *)cis : P(3));
+                const uint8_t *vi = (const uint8_t *)(uintptr_t)*(const uint64_t *)(ci0 + 32);
+                char vbuf[160] = "none", cbuf[96] = "none";
+                if (vi) {
+                    uint32_t na = *(const uint32_t *)(vi + 32);
+                    const uint8_t *at = (const uint8_t *)(uintptr_t)*(const uint64_t *)(vi + 40);
+                    int vo = 0;
+                    for (uint32_t a = 0; at && a < na && vo < (int)sizeof vbuf - 20; a++) {
+                        uint32_t loc = *(const uint32_t *)(at + 16 * a);
+                        uint32_t fmt = *(const uint32_t *)(at + 16 * a + 8);
+                        vo += snprintf(vbuf + vo, sizeof vbuf - vo, "%s%u:%u", a ? "," : "", loc, fmt);
+                    }
+                    if (!na) snprintf(vbuf, sizeof vbuf, "empty");
+                }
+                uint64_t rp = *(const uint64_t *)(ci0 + 112);
+                uint32_t zf = 0, nc = 0, cf[4] = { 0, 0, 0, 0 };
+                if (rp) {
+                    rp_info_get(rp, &zf, &nc, cf);
+                } else {
+                    for (uint64_t nd = *(const uint64_t *)(ci0 + 8); nd; nd = ld64(nd + 8)) {
+                        if (ld32(nd) == 1000044002u) {
+                            uint32_t cnt = ld32(nd + 20); uint64_t pf = ld64(nd + 24); zf = ld32(nd + 32);
+                            for (uint32_t ci_i = 0; pf && ci_i < cnt && ci_i < 4; ci_i++) cf[nc++] = ld32(pf + 4ull * ci_i);
+                            break;
+                        }
+                    }
+                }
+                if (nc) {
+                    int co = 0;
+                    for (uint32_t ci_i = 0; ci_i < nc && co < (int)sizeof cbuf - 16; ci_i++)
+                        co += snprintf(cbuf + co, sizeof cbuf - co, "%s%u", ci_i ? "," : "", cf[ci_i]);
+                }
+                fprintf(stderr, "[pcache] vkCreateGraphicsPipelines FAILED #%lld: r=%d count=%u dt=%.2f ms stages=%u vtx=[%s] color=[%s] depth=%u\n",
+                        fn, r, npl, dt * 1000.0, *(const uint32_t *)(ci0 + 20), vbuf, cbuf, zf);
+            } else {
+                const char *cname = (npl && *(const int32_t *)P(3) == 29) ? *(const char *const *)((const uint8_t *)P(3) + 56) : NULL;
+                fprintf(stderr, "[pcache] vkCreateComputePipelines FAILED #%lld: r=%d count=%u dt=%.2f ms entry=\"%.64s\"\n",
+                        fn, r, npl, dt * 1000.0, cname ? cname : "?");
+            }
+            fflush(stderr);
+        }
+    }
+    if (dt >= 0.050) {
+        static long long slow_log_n = 0;
+        long long sn = __atomic_add_fetch(&slow_log_n, 1, __ATOMIC_RELAXED);
+        if (sn <= 50) {
+            fprintf(stderr, "[pcache] slow %s pipeline compile #%lld: %.1f ms (count=%u, r=%d, cache=%s)\n",
+                    gfx ? "graphics" : "compute", sn, dt * 1000.0, npl, r, use_cache ? (A(1) ? "game" : "ours") : "none");
+            fflush(stderr);
+        }
+    }
+    if (vattrs) { for (uint32_t k = 0; k < npl; k++) free(vattrs[k]); free(vattrs); }
+    if (stages_arr) { for (uint32_t k = 0; k < npl; k++) free(stages_arr[k]); free(stages_arr); }
+    free(tmp_mods); free(vis);
+    if (vs_mods && vs_mods != vs_mods_st) free(vs_mods);
     free(li); free(cis); free(rs); free(dss); free(zss); free(dyn_lists);
-    pthread_mutex_lock(&fr_mu); pl_count += npl; pl_secs += dt; pthread_mutex_unlock(&fr_mu);
+    pthread_mutex_lock(&pl_stat_mu);
+    __atomic_add_fetch(&pl_count, npl, __ATOMIC_RELAXED);
+    if (r != 0) pl_failed += npl;
+    pl_secs += dt;
+    pthread_mutex_unlock(&pl_stat_mu);
     RET(r);
 }
 void rt_pcache_report(char *b, size_t n) {
-    pthread_mutex_lock(&fr_mu); snprintf(b, n, "%lld pipelines built (%.1f s), cache %s %zu KB; %lld of %lld shader modules with invariant position; depth bias: %lld static / %lld dynamic pipelines, %lld vkCmdSetDepthBias (constant %g..%g, slope %g..%g), scale %g",
-        pl_count, pl_secs, pc_loaded ? "loaded" : "new", pc_loaded >> 10, spv_patched, spv_modules, pl_bias_static, pl_bias_dynamic, bias_calls, bias_calls ? bias_min : 0, bias_calls ? bias_max : 0, bias_calls ? slope_min : 0, bias_calls ? slope_max : 0, bias_scale()); pthread_mutex_unlock(&fr_mu);
+    long long vr = __atomic_load_n(&pl_vtx_remapped, __ATOMIC_RELAXED);
+    long long v58 = __atomic_load_n(&pl_vtx_fmt58, __ATOMIC_RELAXED);
+    long long cr = __atomic_load_n(&pl_cache_recovered, __ATOMIC_RELAXED);
+    long long cb = __atomic_load_n(&pl_cache_bypassed, __ATOMIC_RELAXED);
+    pthread_mutex_lock(&pl_stat_mu);
+    int off = snprintf(b, n, "%lld pipelines built (%lld failed, %.1f s), cache %s %zu KB; %lld of %lld shader modules with invariant position; depth bias: %lld static / %lld dynamic pipelines, %lld vkCmdSetDepthBias (constant %g..%g, slope %g..%g), scale %g",
+        pl_count, pl_failed, pl_secs, pc_loaded ? "loaded" : "new", pc_loaded >> 10, spv_patched, spv_modules, pl_bias_static, pl_bias_dynamic, bias_calls, bias_calls ? bias_min : 0, bias_calls ? bias_max : 0, bias_calls ? slope_min : 0, bias_calls ? slope_max : 0, bias_scale());
+    if ((vr || v58 || cr || cb) && off > 0 && (size_t)off < n) {
+        snprintf(b + off, n - (size_t)off, "; vtxfix %lld+%lld, cache-heal %lld+%lld", vr, v58, cr, cb);
+    }
+    pthread_mutex_unlock(&pl_stat_mu);
 }
 
 void rt_vk_set_render_size(uint32_t w, uint32_t h) { render_w = w; render_h = h; }

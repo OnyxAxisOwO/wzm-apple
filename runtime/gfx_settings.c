@@ -162,11 +162,20 @@ static const GfxKey KEYS[] = {
     { "half_float_shaders",  "graphics", "half_float_shaders",  0, 0, 1, NULL, "1", 0 },
     { "depth_clamp_fix",     "graphics", "depth_clamp_fix",     0, 0, 1, NULL, "1", 0 },
     { "queue_order",         "graphics", "queue_order",         0, 0, 1, NULL, "1", 0 },
-    /* experimental (earlier tests; off by default) */
+    /* experimental (earlier tests; off by default; on by default on macOS for MoltenVK shadow/depth fixes) */
+#ifdef __APPLE__
+    { "shadow_compare_fix",  "graphics", "shadow_compare_fix",  0, 0, 1, NULL, "1", 0 },
+#else
     { "shadow_compare_fix",  "graphics", "shadow_compare_fix",  0, 0, 1, NULL, "0", 0 },
+#endif
     { "shadow_compare_bias", "graphics", "shadow_compare_bias", 1, 0, 1e7, NULL, "1", 0 },
+#ifdef __APPLE__
+    { "linear_depth32",      "graphics", "linear_depth32",      0, 0, 1, NULL, "1", 0 },
+    { "depth24_emulation",   "graphics", "depth24_emulation",   0, 0, 1, NULL, "1", 0 },
+#else
     { "linear_depth32",      "graphics", "linear_depth32",      0, 0, 1, NULL, "0", 0 },
     { "depth24_emulation",   "graphics", "depth24_emulation",   0, 0, 1, NULL, "0", 0 },
+#endif
     { "ftou_floor",          "graphics", "ftou_floor",          0, 0, 1, NULL, "0", 0 },
     { "single_queue",        "graphics", "single_queue",        0, 0, 1, NULL, "0", 0 },
     { "depth_bias_live",     "graphics", "depth_bias_live",     0, 0, 1, NULL, "0", 0 },
