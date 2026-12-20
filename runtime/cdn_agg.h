@@ -71,6 +71,13 @@ static int agg_ready(void) {
     static int on = -1;
     pthread_mutex_lock(&agg_mu);
     if (on < 0) { const char *e = getenv("WZM_CDN_AGG"); on = !(e && !strcmp(e, "0")); }
+#ifdef WZM_IOS
+    if (on && !agg_npk && getenv("WZM_IOS_BOOT_FILES")) {
+        char index[1536];
+        int n=snprintf(index,sizeof index,"%s/abb52c86.decoded",getenv("WZM_IOS_BOOT_FILES"));
+        if (n>0 && (size_t)n<sizeof index) agg_parse(index);
+    }
+#endif
     if (on && !agg_npk) agg_parse("abb52c86.decoded");
     int r = on && agg_npk; pthread_mutex_unlock(&agg_mu);
     return r;
@@ -221,7 +228,12 @@ static int agg_send(const AggPack *p, const char *host, const char *path, long l
             if (r.dead) { ok = 0; break; }
             if (at > re) break;
             if (g) tries = 0; else if (++tries >= 8) { ok = 0; break; }
+#ifdef WZM_IOS
+            /* A complete bounded range is followed immediately by the next. */
+            if (!g) Sleep(2000);
+#else
             Sleep(g ? 500 : 2000);
+#endif
         }
         off = r.off; k = r.k;   /* the shard the range ends in is not counted: nothing is wanted behind it */
         if (at > to) break;

@@ -494,6 +494,7 @@ int rt_oldmap_tool(int argc, char **argv) {
     static uint64_t ctors[8192]; size_t nctor = 0;
     rt_load_image("libgame.so", ctors, &nctor, 8192);
     g_c = rt_new_thread_ctx();
+    if (!g_c) return 1;
     ST[0] = 1; THR stt = thr_start(status_thread, NULL);
     fprintf(stderr, "[oldmap] building from %s (%lld steps)\n", argv[2], ST[2]); fflush(stderr);
     unsigned long t0 = tick_ms();

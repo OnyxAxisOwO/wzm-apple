@@ -64,14 +64,17 @@ static int vk_log_calls;
 
 #ifdef WZM_IOS
 extern void *vkGetInstanceProcAddr(void *instance, const char *pName);
+extern void *vkGetDeviceProcAddr(void *device, const char *pName);
 extern int rt_ios_is_background(void);
 static void *ios_vk_inst;
 static void *get_export(const char *name) {
     if (!name) return NULL;
     if (!strcmp(name, "vkGetInstanceProcAddr")) return (void *)vkGetInstanceProcAddr;
+    if (!strcmp(name, "vkGetDeviceProcAddr"))   return (void *)vkGetDeviceProcAddr;
     void *inst = __atomic_load_n(&ios_vk_inst, __ATOMIC_ACQUIRE);
     void *p = vkGetInstanceProcAddr(inst, name);
     if (!p && inst) p = vkGetInstanceProcAddr(NULL, name);
+    if (!p) p = dlsym(RTLD_DEFAULT, name);
     return p;
 }
 #else
@@ -111,8 +114,12 @@ int rt_vk_init(void) {
 #elif defined(__APPLE__)
     /* macOS / MoltenVK defaults (overridable via environment):
      * - maximize concurrent Metal shader/pipeline compilation to cut in-match hitches
+     * - offload vkQueueSubmit Metal command encoding off the Backend thread onto MoltenVK's async GCD queue
+     * - raise active MTLCommandBuffer pool per queue (64 -> 128) so high-FPS async submits never stall
      * - log MoltenVK errors ([mvk-error]) instead of Homebrew MoltenVK's silent default (0) */
     setenv("MVK_CONFIG_SHOULD_MAXIMIZE_CONCURRENT_COMPILATION", "1", 0);
+    setenv("MVK_CONFIG_SYNCHRONOUS_QUEUE_SUBMITS", "0", 0);
+    setenv("MVK_CONFIG_MAX_ACTIVE_METAL_COMMAND_BUFFERS_PER_QUEUE", "128", 0);
     setenv("MVK_CONFIG_LOG_LEVEL", "1", 0);
     if (!getenv("VK_ICD_FILENAMES")) {
         static const char *const icds[] = {
@@ -263,7 +270,8 @@ int rt_vk_probe_memory(uint64_t *devlocal_mb, uint64_t *usable_mb, char *name, s
 
 /* ---------------- thunk table ---------------- */
 enum { K_GENERIC, K_LINEWIDTH, K_DEPTHBIAS, K_DEPTHBOUNDS, K_SPECIAL };
-typedef struct VkEnt { char *name; void *host; int kind, alloc_idx; void (*handler)(Ctx *); uint64_t thunk; struct VkEnt *next; long long calls; } VkEnt;
+typedef struct VkEnt { char *name; void *host; int kind, alloc_idx, fast8; void (*handler)(Ctx *); uint64_t thunk; struct VkEnt *next; long long calls; } VkEnt;
+typedef uint64_t (*G8)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
 #define VK_HASH 4096
 static VkEnt *vk_tab[VK_HASH];
 static pthread_mutex_t vk_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -291,12 +299,37 @@ static const struct { const char *n; int i; } ALLOC_ARG[] = {
     {"vkCreateSamplerYcbcrConversionKHR", 2}, {"vkDestroySamplerYcbcrConversionKHR", 2},
     {NULL, 0} };
 static int alloc_index(const char *n) { for (int i = 0; ALLOC_ARG[i].n; i++) if (!strcmp(ALLOC_ARG[i].n, n)) return ALLOC_ARG[i].i; return -1; }
+/* Hot Vulkan commands with <= 8 integer/pointer arguments and no allocator callback: register-only forwarding. */
+static int is_fast8_vk(const char *n) {
+    static const char *const F[] = {
+        "vkUpdateDescriptorSetWithTemplate", "vkUpdateDescriptorSetWithTemplateKHR", "vkUpdateDescriptorSets",
+        "vkCmdBindVertexBuffers", "vkCmdBindIndexBuffer",
+        "vkCmdDraw", "vkCmdDrawIndexed", "vkCmdDrawIndirect", "vkCmdDrawIndexedIndirect",
+        "vkCmdDispatch", "vkCmdDispatchIndirect",
+        "vkCmdNextSubpass", "vkCmdNextSubpass2", "vkCmdNextSubpass2KHR",
+        "vkCmdWriteTimestamp", "vkCmdResetQueryPool", "vkCmdBeginQuery", "vkCmdEndQuery",
+        "vkCmdFillBuffer", "vkCmdUpdateBuffer", "vkCmdCopyBuffer",
+        "vkResetCommandPool", "vkResetDescriptorPool", "vkAllocateDescriptorSets", "vkFreeDescriptorSets",
+        "vkWaitForFences", "vkResetFences", "vkGetFenceStatus", "vkAcquireNextImageKHR", "vkEndCommandBuffer",
+        "vkCmdSetStencilReference", "vkCmdSetStencilCompareMask", "vkCmdSetStencilWriteMask",
+        "vkCmdSetDepthTestEnable", "vkCmdSetDepthWriteEnable", "vkCmdSetCullMode", "vkCmdSetFrontFace",
+        "vkCmdSetPrimitiveTopology", NULL
+    };
+    for (int i = 0; F[i]; i++) if (!strcmp(F[i], n)) return 1;
+    return 0;
+}
+static volatile int astc_ever_used;
+static int fx_on(void);
 
 static void h_generic(Ctx *c);
 static void h_linewidth(Ctx *c);
 static void h_depthbias(Ctx *c);
 static void h_bind_pipeline(Ctx *c);
 static void h_create_render_pass(Ctx *c);
+static void h_destroy_render_pass(Ctx *c);
+static void h_destroy_framebuffer(Ctx *c);
+static void mbg_forget_image(uint64_t img);
+static void mbg_forget_view(uint64_t view);
 static void h_draw(Ctx *c);
 static void h_begin_rp(Ctx *c);
 static void h_begin_rendering(Ctx *c);
@@ -304,7 +337,7 @@ static void h_end_rp(Ctx *c);
 static void mbg_rp_note(uint64_t rp, uint64_t ci, int v2); static int mbg_live_now(void); static void mbg_ldr_note(uint64_t rp, uint64_t ci, int v2);
 static void mbg_view_note(uint64_t view, uint64_t image, uint32_t fmt); static void h_create_framebuffer(Ctx *c);
 typedef struct MbgRp MbgRp; static MbgRp *mbg_pre_begin(uint64_t cmd, uint64_t rp, uint32_t w, uint32_t contents); static void mbg_in_pass(uint64_t cmd, MbgRp *r, const uint32_t *area);
-static void mbg_ldr_begin(uint64_t cmd, uint64_t rp, const uint32_t *area); static volatile int mbg_pend; static void mbg_barrier_note(uint64_t img, uint32_t layout); static void mbg_barrier_note2(uint64_t img, uint32_t from, uint32_t to, int v2); static void h_pipeline_barrier2(Ctx *c); static void mbg_after_end(uint64_t cmd); static void trk_graphics_pipe(uint64_t cmd, uint64_t pipe);
+static void mbg_ldr_begin(uint64_t cmd, uint64_t rp, const uint32_t *area); static volatile int mbg_pend; static volatile uint64_t mbg_hsrc; static __thread int tl_fx_mvdisp; static void mbg_barrier_note(uint64_t img, uint32_t layout); static void mbg_barrier_note2(uint64_t img, uint32_t from, uint32_t to, int v2); static void h_pipeline_barrier2(Ctx *c); static void mbg_after_end(uint64_t cmd); static void trk_graphics_pipe(uint64_t cmd, uint64_t pipe);
 static void trk_graphics_sets(uint64_t cmd, uint64_t layout, uint32_t first, uint32_t n, const void *sets, uint32_t nd, const void *dyn); static void trkg_clear(uint64_t cmd);
 static void h_set_viewport(Ctx *c); static void h_set_scissor(Ctx *c);
 static void fx_rp_note(uint64_t rp, uint64_t ci, int v2); static void fx_begin(uint64_t cmd, uint64_t rp, uint64_t fb, const uint32_t *area); static void fx_end(uint64_t cmd);   /* [fsr4] */
@@ -355,6 +388,8 @@ static uint64_t thunk_for(const char *name, void *host) {
         else if (!strcmp(name, "vkCreateSampler")) { h = h_create_sampler; kind = K_SPECIAL; }
         else if (!strcmp(name, "vkCmdBindPipeline")) { h = h_bind_pipeline; kind = K_SPECIAL; }
         else if (!strcmp(name, "vkCreateRenderPass") || !strcmp(name, "vkCreateRenderPass2") || !strcmp(name, "vkCreateRenderPass2KHR")) h = h_create_render_pass;
+        else if (!strcmp(name, "vkDestroyRenderPass")) h = h_destroy_render_pass;
+        else if (!strcmp(name, "vkDestroyFramebuffer")) h = h_destroy_framebuffer;
         else if (!strncmp(name, "vkCmdDraw", 9)) h = h_draw;
         else if (!strcmp(name, "vkCmdBeginRenderPass") || !strcmp(name, "vkCmdBeginRenderPass2") || !strcmp(name, "vkCmdBeginRenderPass2KHR")) h = h_begin_rp;
         else if (!strcmp(name, "vkCmdBeginRendering") || !strcmp(name, "vkCmdBeginRenderingKHR")) h = h_begin_rendering;
@@ -370,6 +405,7 @@ static uint64_t thunk_for(const char *name, void *host) {
         if (e->host == host && !strcmp(e->name, name)) { pthread_mutex_unlock(&vk_mu); return e->thunk; }
     VkEnt *e = calloc(1, sizeof *e);
     e->name = strdup(name); e->host = host; e->kind = kind; e->handler = h; e->alloc_idx = alloc_index(name);
+    e->fast8 = (e->alloc_idx < 0) && is_fast8_vk(name);
     e->thunk = rt_register_thunk_user(e->name, h, e);
     e->next = vk_tab[k]; vk_tab[k] = e;
     pthread_mutex_unlock(&vk_mu);
@@ -419,6 +455,11 @@ static void dt_dispatch(Ctx *c, const char *nm, const uint64_t *a) {
 }
 static void h_generic(Ctx *c) {
     VkEnt *e = ENT();
+    if (__builtin_expect(e->fast8 && !vk_log_calls && !dt_np, 1)) {
+        e->calls++;
+        c->x[0] = ((G8)e->host)(c->x[0], c->x[1], c->x[2], c->x[3], c->x[4], c->x[5], c->x[6], c->x[7]);
+        return;
+    }
     uint64_t a[16];
     for (int i = 0; i < 8; i++) a[i] = c->x[i];
     for (int i = 0; i < 8; i++) a[8 + i] = ld64(c->sp + 8 * (uint64_t)i);   /* arguments 9.. are on the guest stack, 8 bytes each */
@@ -523,15 +564,21 @@ static void h_create_render_pass(Ctx *c) {   /* (device, pCreateInfo, pAllocator
 }
 static __thread uint64_t tl_cmd; static __thread uint32_t tl_pflags;      /* pipeline class last bound on this thread's command buffer */
 static int rp_index; static __thread uint64_t tl_rp_cmd; static __thread int tl_rp_idx = -1; static int skip_rp_v = -1;
-static uint32_t skip_flags_v, skip_exact_v, skip_all_v; static int skip_cmp_v; static long long skipped_draws;
+/* Release builds never enter skip_tune. A zero-initialized exact filter would drop class 0. */
+static uint32_t skip_flags_v, skip_exact_v = 0xffffffffu, skip_all_v; static int skip_cmp_v; static int skip_any_v; static long long skipped_draws;
 static void skip_tune(void) {
     if (!WZM_DEV) return;   /* draw-skip test switches: development only */
     static int gen = -1; extern int rt_settings_gen(void); extern const char *rt_setting(const char *, const char *, const char *);
     int g = rt_settings_gen();
-    if (g != gen) { gen = g; skip_flags_v = (uint32_t)strtoul(rt_setting("debug", "skip_flags", "0"), NULL, 0); skip_cmp_v = atoi(rt_setting("debug", "skip_cmp", "0"));
-                    skip_exact_v = (uint32_t)strtoul(rt_setting("debug", "skip_exact", "0xffffffff"), NULL, 0);     /* one class exactly, as listed by wzm_dynstate.flag */
-                    skip_all_v = (uint32_t)strtoul(rt_setting("debug", "skip_all", "0"), NULL, 0);
-                    skip_rp_v = atoi(rt_setting("debug", "skip_rp", "-1")); }                /* classes having all these bits */
+    if (__builtin_expect(g != gen, 0)) {
+        gen = g;
+        skip_flags_v = (uint32_t)strtoul(rt_setting("debug", "skip_flags", "0"), NULL, 0);
+        skip_cmp_v = atoi(rt_setting("debug", "skip_cmp", "0"));
+        skip_exact_v = (uint32_t)strtoul(rt_setting("debug", "skip_exact", "0xffffffff"), NULL, 0);     /* one class exactly, as listed by wzm_dynstate.flag */
+        skip_all_v = (uint32_t)strtoul(rt_setting("debug", "skip_all", "0"), NULL, 0);
+        skip_rp_v = atoi(rt_setting("debug", "skip_rp", "-1"));                /* classes having all these bits */
+        skip_any_v = (skip_rp_v >= 0) || skip_flags_v || skip_cmp_v || skip_all_v || (skip_exact_v != 0xffffffffu);
+    }
 }
 /* One-frame trace (wzm_trace.flag -> wzm_trace.txt): render pass begins (depth format, area) and runs of draws per
  * pipeline class, in the order they were recorded, with the command buffer of each. */
@@ -566,15 +613,25 @@ static __thread uint64_t tl_pipe;
  * trace; -1 = off). Its target then keeps its old content. */
 static __thread uint64_t tl_mbg_cmd, tl_mbg_rp, tl_mbg_fb; static __thread uint32_t tl_mbg_area[4];
 static void h_begin_rp(Ctx *c) {
+    int tr = trace_on, mbg = mbg_live_now(), fx = fx_on();
+    if (__builtin_expect(!tr && !mbg && !mbg_pend && !fx && skip_rp_v < 0, 1)) {
+        tl_mbg_rp = 0;
+        ((void (*)(uint64_t, uint64_t, uint64_t))ENT()->host)(c->x[0], c->x[1], c->x[2]);
+        return;
+    }
     tl_mbg_cmd = c->x[0]; tl_mbg_rp = ld64(A(1) + 16); tl_mbg_fb = ld64(A(1) + 24); memcpy(tl_mbg_area, (const void *)(uintptr_t)(A(1) + 32), 16);
     tl_rp_cmd = c->x[0]; tl_rp_idx = __atomic_fetch_add(&rp_index, 1, __ATOMIC_RELAXED);   /* vkCmdBeginRenderPass / 2 (cmd, VkRenderPassBeginInfo: renderPass 16, framebuffer 24, renderArea 32) */
-    if (trace_on) { uint64_t rp = ld64(A(1) + 16); tr_add(c->x[0], 1, rp, rp_zfmt(rp) | ((uint32_t)tl_rp_idx << 16), ld32(A(1) + 40), ld32(A(1) + 44), 0); }
-    uint64_t cmd = c->x[0]; const char *nm = ENT()->name; int v2 = nm[strlen(nm) - 1] == '2' || strstr(nm, "2KHR") != NULL;
-    uint32_t contents = v2 ? (A(2) ? ld32(A(2) + 16) : 0) : (uint32_t)A(2);
-    MbgRp *mr = mbg_pre_begin(cmd, tl_mbg_rp, tl_mbg_area[2], contents);
-    if (!mr && mbg_pend == 1) mbg_ldr_begin(cmd, tl_mbg_rp, tl_mbg_area);
+    if (tr) { uint64_t rp = ld64(A(1) + 16); tr_add(c->x[0], 1, rp, rp_zfmt(rp) | ((uint32_t)tl_rp_idx << 16), ld32(A(1) + 40), ld32(A(1) + 44), 0); }
+    uint64_t cmd = c->x[0];
+    MbgRp *mr = NULL;
+    if (mbg || mbg_pend) {
+        const char *nm = ENT()->name; int v2 = nm[strlen(nm) - 1] == '2' || strstr(nm, "2KHR") != NULL;
+        uint32_t contents = v2 ? (A(2) ? ld32(A(2) + 16) : 0) : (uint32_t)A(2);
+        mr = mbg_pre_begin(cmd, tl_mbg_rp, tl_mbg_area[2], contents);
+        if (!mr && mbg_pend == 1) mbg_ldr_begin(cmd, tl_mbg_rp, tl_mbg_area);
+    }
     uint32_t area[4]; memcpy(area, tl_mbg_area, 16);
-    fx_begin(cmd, tl_mbg_rp, tl_mbg_fb, area);   /* [fsr4] which pass this is (notes only) */
+    if (fx) fx_begin(cmd, tl_mbg_rp, tl_mbg_fb, area);   /* [fsr4] which pass this is (notes only) */
     h_generic(c);
     if (mr) mbg_in_pass(cmd, mr, area);
 }
@@ -582,11 +639,31 @@ static void h_begin_rendering(Ctx *c) {   /* vkCmdBeginRendering (cmd, VkRenderi
     if (trace_on) tr_add(c->x[0], 1, 0, ld64(A(1) + 56) ? 999 : 0, ld32(A(1) + 28), ld32(A(1) + 32), 0);
     h_generic(c);
 }
-static void h_end_rp(Ctx *c) { uint64_t cmd = c->x[0]; if (trace_on) tr_add(cmd, 3, 0, 0, 0, 0, 0); h_generic(c); mbg_after_end(cmd); fx_end(cmd); }   /* (h_generic leaves the return value in x0) */
+static void h_end_rp(Ctx *c) {
+    uint64_t cmd = c->x[0];
+    if (__builtin_expect(!trace_on && !tl_mbg_rp && !fx_on(), 1)) {
+        ((void (*)(uint64_t, uint64_t))ENT()->host)(cmd, c->x[1]);
+        return;
+    }
+    if (trace_on) tr_add(cmd, 3, 0, 0, 0, 0, 0);
+    h_generic(c);
+    if (tl_mbg_rp) mbg_after_end(cmd);
+    if (fx_on()) fx_end(cmd);
+}
 static void h_draw(Ctx *c) {   /* vkCmdDraw*, first argument = command buffer */
+    skip_tune();
+    if (__builtin_expect(!trace_on && !skip_any_v, 1)) {
+        VkEnt *e = ENT();
+        if (__builtin_expect(e->fast8 && !vk_log_calls, 1)) {
+            e->calls++;
+            ((G8)e->host)(c->x[0], c->x[1], c->x[2], c->x[3], c->x[4], c->x[5], c->x[6], c->x[7]);
+            return;
+        }
+        h_generic(c);
+        return;
+    }
     if (trace_on) { const char *nm = ENT()->name; int ind = strstr(nm, "Indirect") != NULL;
                     tr_add(c->x[0], 2, tl_cmd == c->x[0] ? tl_pipe : 0, tl_cmd == c->x[0] ? tl_pflags : 0, 0, 0, ind ? 0 : (uint32_t)c->x[1] * (unsigned long long)(uint32_t)c->x[2]); }
-    skip_tune();
     if (skip_rp_v >= 0 && tl_rp_cmd == c->x[0] && tl_rp_idx == skip_rp_v) { skipped_draws++; return; }
     if ((skip_flags_v || skip_cmp_v || skip_all_v || skip_exact_v != 0xffffffffu) && tl_cmd == c->x[0] && (tl_pflags & PF_KNOWN)) {
         if ((tl_pflags & skip_flags_v) || (tl_pflags & ~PF_KNOWN) == skip_exact_v || (skip_all_v && (tl_pflags & skip_all_v) == skip_all_v) || (skip_cmp_v && (tl_pflags & PF_DTEST) && (int)((tl_pflags >> PF_CMP_SHIFT) & 7) == skip_cmp_v - 1)) { skipped_draws++; return; }
@@ -685,14 +762,22 @@ static float clamp_fix(float cl) { return clamp_fix_v && cl == 0.0f ? 0.0f : cl;
 static long long bias_binds;
 static void trk_compute_pipe(uint64_t cmd, uint64_t pipe);
 static void h_bind_pipeline(Ctx *c) {   /* (commandBuffer, pipelineBindPoint, pipeline) */
-    ((void (*)(uint64_t, uint32_t, uint64_t))ENT()->host)(c->x[0], (uint32_t)c->x[1], c->x[2]);
-    if ((uint32_t)c->x[1] == 1) trk_compute_pipe(c->x[0], c->x[2]);
-    if ((uint32_t)c->x[1] == 1) fx_bind_note(c->x[0], c->x[2]);   /* [fsr4] */
-    if ((uint32_t)c->x[1] != 0) return;
-    trk_graphics_pipe(c->x[0], c->x[2]);
+    uint32_t bp = (uint32_t)c->x[1];
+    ((void (*)(uint64_t, uint32_t, uint64_t))ENT()->host)(c->x[0], bp, c->x[2]);
+    if (bp == 1) {
+        int fx = fx_on();
+        if (__builtin_expect(fx || mbg_live_now() || __atomic_load_n(&astc_ever_used, __ATOMIC_RELAXED) || dt_np, 0))
+            trk_compute_pipe(c->x[0], c->x[2]);
+        if (__builtin_expect(fx, 0)) fx_bind_note(c->x[0], c->x[2]);   /* [fsr4] */
+        return;
+    }
+    if (bp != 0) return;
+    if (__builtin_expect(mbg_live_now() || fx_on(), 0)) trk_graphics_pipe(c->x[0], c->x[2]);
+    int bl = bias_live();
+    if (__builtin_expect(!bl && !trace_on && !skip_any_v, 1)) return;
     BiasEnt ent; int have_ent = bias_tab_get(c->x[2], &ent);
     tl_cmd = c->x[0]; tl_pflags = have_ent ? ent.flags : 0; tl_pipe = c->x[2];
-    if (!have_ent || !ent.on || !bias_live()) return;
+    if (!have_ent || !ent.on || !bl) return;
     static void (*setb)(uint64_t, float, float, float);
     if (!setb) setb = (void (*)(uint64_t, float, float, float))get_export("vkCmdSetDepthBias");
     if (ent.on == 2) { setb(c->x[0], match_bias(), 0.0f, 0.0f); bias_binds++; return; }
@@ -1145,23 +1230,21 @@ static void h_create_swapchain(Ctx *c) {   /* (device, pCreateInfo, pAllocator, 
             for (uint32_t i = 0; i < n; i++) if (m[i] == u[22]) ok = 1;
             if (!ok) { fprintf(stderr, "[vk] swapchain: present mode %u -> FIFO\n", u[22]); u[22] = 2; }
             /* [graphics] vsync = 1: FIFO (waits for the display); 0: MAILBOX (no tearing, no wait) or else IMMEDIATE;
-             * unset: the game's own choice (on macOS, default to FIFO so Metal paces cleanly up to display refresh).
+             * unset: on macOS default to IMMEDIATE (WindowServer composites tear-free and fps_limit paces to display
+             * refresh, avoiding FIFO's half-refresh cliff and CAMetalDrawable stalls); on iOS keep FIFO.
              * WZM_VSYNC wins. Applies to the next swapchain (restart or resolution change). */
             extern int rt_setting_int(const char *, const char *, int); const char *ve = getenv("WZM_VSYNC");
             int vs = (ve && *ve) ? atoi(ve) : rt_setting_int("graphics", "vsync", -1);
-#ifdef __APPLE__
+#ifdef WZM_IOS
             if (vs < 0) vs = 1;
+#elif defined(__APPLE__)
+            if (vs < 0) vs = 0;
 #endif
             if (vs >= 0) {
                 int has_mb = 0, has_im = 0; for (uint32_t i = 0; i < n; i++) { if (m[i] == 1) has_mb = 1; if (m[i] == 0) has_im = 1; }
                 uint32_t want = vs ? 2 : has_mb ? 1 : has_im ? 0 : 2;
                 if (want != u[22]) fprintf(stderr, "[vk] swapchain: present mode %u (%s) -> %u (%s) (vsync %s)\n",
                                            u[22], pmode_name(u[22]), want, pmode_name(want), vs ? "on" : "off");
-#ifdef __APPLE__
-                if (want == 0) {
-                    fprintf(stderr, "[vk] swapchain: note: IMMEDIATE requested on macOS (vsync=0); FIFO (vsync=1) is recommended on Metal/MoltenVK for full display refresh without tearing or WindowServer contention\n");
-                }
-#endif
                 u[22] = want;
             }
         }
@@ -1344,6 +1427,24 @@ static pthread_mutex_t astc_mu = PTHREAD_MUTEX_INITIALIZER;
 static int astc_on = -1;
 static HMap m_img, m_buf, m_mem, m_cmd, m_pool;
 static HMap m_queue_family;                     /* queue -> family index + 1 */
+static uint64_t qfam_q[32]; static uintptr_t qfam_f[32]; static volatile int qfam_n;
+static void qfam_record(uint64_t q, uintptr_t fam1) {
+    if (!q) return;
+    pthread_mutex_lock(&astc_mu);
+    hm_put(&m_queue_family, q, (void *)fam1);
+    int n = qfam_n, found = 0;
+    for (int i = 0; i < n; i++) if (qfam_q[i] == q) { qfam_f[i] = fam1; found = 1; break; }
+    if (!found && n < 32) { qfam_q[n] = q; qfam_f[n] = fam1; __atomic_store_n(&qfam_n, n + 1, __ATOMIC_RELEASE); }
+    pthread_mutex_unlock(&astc_mu);
+}
+static inline uintptr_t qfam_lookup_fast(uint64_t q) {
+    int n = __atomic_load_n(&qfam_n, __ATOMIC_ACQUIRE);
+    for (int i = 0; i < n; i++) if (qfam_q[i] == q) return qfam_f[i];
+    pthread_mutex_lock(&astc_mu);
+    uintptr_t fam = (uintptr_t)hm_get(&m_queue_family, q);
+    pthread_mutex_unlock(&astc_mu);
+    return fam;
+}
 typedef struct { uint32_t orig, fmt, w, h, mips, layers; int bw, bh; uint64_t own_mem; int bc7; } ConvImg;   /* bc7: kept as BC7, not RGBA8 */
 typedef struct { uint64_t mem, off; } BufBind;
 typedef struct { uint8_t *base; } MemMap;          /* host address of memory offset 0 while the game has it mapped */
@@ -1606,7 +1707,7 @@ static void h_create_image(Ctx *c) {   /* (device, pCreateInfo, pAllocator, pIma
         ConvImg *ci2 = calloc(1, sizeof *ci2);
         ci2->orig = fmt; ci2->fmt = *(uint32_t *)(ci + 24); ci2->w = w; ci2->h = hgt; ci2->mips = *(uint32_t *)(ci + 40); ci2->layers = *(uint32_t *)(ci + 44);
         astc_block_dims(fmt, &ci2->bw, &ci2->bh); ci2->bc7 = bc7;
-        pthread_mutex_lock(&astc_mu); hm_put(&m_img, ld64(A(3)), ci2); astc_stat_images++; if (bc7) astc_stat_bc7++; pthread_mutex_unlock(&astc_mu);
+        pthread_mutex_lock(&astc_mu); hm_put(&m_img, ld64(A(3)), ci2); astc_stat_images++; if (bc7) astc_stat_bc7++; __atomic_store_n(&astc_ever_used, 1, __ATOMIC_RELEASE); pthread_mutex_unlock(&astc_mu);
     }
     if (r != 0) { static int nf = 0; if (nf < 30) { nf++; fprintf(stderr, "[vk] vkCreateImage format %u %ux%u usage %#x -> %d\n", fmt, w, hgt, ld32(A(1) + 56), r); } }
     if (r == 0 && *(uint32_t *)(ci + 20) == 0 && img1d_log()) {              /* VK_IMAGE_TYPE_1D */
@@ -1617,14 +1718,19 @@ static void h_create_image(Ctx *c) {   /* (device, pCreateInfo, pAllocator, pIma
     RET(r);
 }
 static void h_destroy_image(Ctx *c) {   /* (device, image, pAllocator) */
-    pthread_mutex_lock(&astc_mu); ConvImg *ci = hm_del(&m_img, A(1)); pthread_mutex_unlock(&astc_mu);
+    ConvImg *ci = NULL;
+    if (__builtin_expect(__atomic_load_n(&astc_ever_used, __ATOMIC_ACQUIRE), 0)) {
+        pthread_mutex_lock(&astc_mu); ci = hm_del(&m_img, A(1)); pthread_mutex_unlock(&astc_mu);
+    }
     r32_has(A(1), 1); rb10_has(A(1), 1);   /* [rb10] */
+    mbg_forget_image(A(1));
     fx_forget_image(A(1));   /* [fsr4live] */
     ((void (*)(void *, uint64_t, void *))ENT()->host)(P(0), A(1), NULL);
     if (ci && ci->own_mem) ((void (*)(void *, uint64_t, void *))get_export("vkFreeMemory"))(P(0), ci->own_mem, NULL);
     free(ci);
 }
 static void h_destroy_image_view(Ctx *c) {   /* (device, view, pAllocator) [fsr4live] our framebuffers on the game's view go with it */
+    mbg_forget_view(A(1));
     fx_forget_view(A(1));
     ((void (*)(void *, uint64_t, void *))ENT()->host)(P(0), A(1), NULL);
 }
@@ -1665,6 +1771,10 @@ static void conv_bind_check(void *dev, uint64_t img, uint64_t mem, uint64_t off)
     pthread_mutex_unlock(&astc_mu);
 }
 static void h_bind_image_memory(Ctx *c) {   /* (device, image, memory, memoryOffset) */
+    if (__builtin_expect(!__atomic_load_n(&astc_ever_used, __ATOMIC_ACQUIRE), 1)) {
+        RET(((VkResult (*)(void *, uint64_t, uint64_t, uint64_t))ENT()->host)(P(0), A(1), A(2), A(3)));
+        return;
+    }
     pthread_mutex_lock(&astc_mu); ConvImg *ci = hm_get(&m_img, A(1)); pthread_mutex_unlock(&astc_mu);
     if (ci) conv_bind_check(P(0), A(1), A(2), A(3));
     uint64_t own = ci && !ci->own_mem ? conv_own_memory(P(0), A(1)) : 0;
@@ -1677,6 +1787,10 @@ static void h_bind_image_memory(Ctx *c) {   /* (device, image, memory, memoryOff
     RET(((VkResult (*)(void *, uint64_t, uint64_t, uint64_t))ENT()->host)(P(0), A(1), A(2), A(3)));
 }
 static void h_bind_image_memory2(Ctx *c) {   /* (device, count, VkBindImageMemoryInfo*: image 16, memory 24, offset 32; 40 bytes) */
+    if (__builtin_expect(!__atomic_load_n(&astc_ever_used, __ATOMIC_ACQUIRE), 1)) {
+        RET(((VkResult (*)(void *, uint32_t, void *))ENT()->host)(P(0), (uint32_t)A(1), P(2)));
+        return;
+    }
     uint32_t n = (uint32_t)A(1);
     uint8_t *bi = malloc(40ull * (n ? n : 1)); memcpy(bi, P(2), 40ull * n);
     uint64_t *own = calloc(n ? n : 1, 8);
@@ -1704,7 +1818,7 @@ static void h_create_image_view(Ctx *c) {   /* (device, pCreateInfo, pAllocator,
         *(uint32_t *)(vi + 36) = 68;
         for (int k = 0; k < 4; k++) { uint32_t *cs = (uint32_t *)(vi + 40) + k; uint32_t v = *cs ? *cs : 3u + (uint32_t)k; *cs = v == 3 ? 5 : v == 5 ? 3 : v; }   /* identity resolved, R <-> B */
     }
-    if (is_astc(fmt)) {
+    if (__builtin_expect(__atomic_load_n(&astc_ever_used, __ATOMIC_ACQUIRE), 0) && is_astc(fmt)) {
         pthread_mutex_lock(&astc_mu); ConvImg *ci = hm_get(&m_img, *(uint64_t *)(vi + 24)); pthread_mutex_unlock(&astc_mu);
         if (ci) *(uint32_t *)(vi + 36) = ci->bc7 ? (astc_srgb(fmt) ? 146 : 145) : astc_srgb(fmt) ? 43 : 37;
     }
@@ -1719,18 +1833,22 @@ static void bind_buf(uint64_t buf, uint64_t mem, uint64_t off) {
     BufBind *b = malloc(sizeof *b); b->mem = mem; b->off = off;
     pthread_mutex_lock(&astc_mu); free(hm_del(&m_buf, buf)); hm_put(&m_buf, buf, b); pthread_mutex_unlock(&astc_mu);
 }
+static int upchk_on(void);
 static void h_bind_buffer_memory(Ctx *c) {   /* (device, buffer, memory, memoryOffset) */
     VkResult r = ((VkResult (*)(void *, uint64_t, uint64_t, uint64_t))ENT()->host)(P(0), A(1), A(2), A(3));
-    if (r == 0) bind_buf(A(1), A(2), A(3));
+    if (r == 0 && __builtin_expect(__atomic_load_n(&astc_ever_used, __ATOMIC_RELAXED) || upchk_on() || img1d_n, 0)) bind_buf(A(1), A(2), A(3));
     RET(r);
 }
 static void h_bind_buffer_memory2(Ctx *c) {   /* (device, count, VkBindBufferMemoryInfo*: buffer 16, memory 24, offset 32; 40 bytes) */
     VkResult r = ((VkResult (*)(void *, uint32_t, void *))ENT()->host)(P(0), (uint32_t)A(1), P(2));
-    if (r == 0) for (uint32_t i = 0; i < (uint32_t)A(1); i++) { uint64_t e = A(2) + 40ull * i; bind_buf(ld64(e + 16), ld64(e + 24), ld64(e + 32)); }
+    if (r == 0 && __builtin_expect(__atomic_load_n(&astc_ever_used, __ATOMIC_RELAXED) || upchk_on() || img1d_n, 0))
+        for (uint32_t i = 0; i < (uint32_t)A(1); i++) { uint64_t e = A(2) + 40ull * i; bind_buf(ld64(e + 16), ld64(e + 24), ld64(e + 32)); }
     RET(r);
 }
 static void h_destroy_buffer(Ctx *c) {   /* (device, buffer, pAllocator) */
-    pthread_mutex_lock(&astc_mu); free(hm_del(&m_buf, A(1))); pthread_mutex_unlock(&astc_mu);
+    if (__builtin_expect(__atomic_load_n(&astc_ever_used, __ATOMIC_RELAXED) || upchk_on() || img1d_n, 0)) {
+        pthread_mutex_lock(&astc_mu); free(hm_del(&m_buf, A(1))); pthread_mutex_unlock(&astc_mu);
+    }
     ((void (*)(void *, uint64_t, void *))ENT()->host)(P(0), A(1), NULL);
 }
 /* development: every mapped block's host address, for rt_vk_memfind (wzm_memfind.flag in main.c) */
@@ -1798,7 +1916,7 @@ static void cmd_forget(uint64_t cmd) {   /* astc_mu held */
 }
 static void h_allocate_cmd(Ctx *c) {   /* (device, VkCommandBufferAllocateInfo*: pool 16, level 24, count 28, pCmds) */
     VkResult r = ((VkResult (*)(void *, void *, void *))ENT()->host)(P(0), P(1), P(2));
-    if (r == 0) {
+    if (r == 0 && __builtin_expect(__atomic_load_n(&astc_ever_used, __ATOMIC_ACQUIRE), 0)) {
         uint64_t pool = ld64(A(1) + 16); uint32_t n = ld32(A(1) + 28);
         pthread_mutex_lock(&astc_mu);
         for (uint32_t i = 0; i < n; i++) { uint64_t cmd = ld64(A(2) + 8ull * i); cmd_forget(cmd); cmd_state(cmd, 1)->pool = pool; }
@@ -1807,9 +1925,11 @@ static void h_allocate_cmd(Ctx *c) {   /* (device, VkCommandBufferAllocateInfo*:
     RET(r);
 }
 static void h_free_cmds(Ctx *c) {   /* (device, pool, count, pCmds) */
-    pthread_mutex_lock(&astc_mu);
-    for (uint32_t i = 0; i < (uint32_t)A(2); i++) cmd_forget(ld64(A(3) + 8ull * i));
-    pthread_mutex_unlock(&astc_mu);
+    if (__builtin_expect(__atomic_load_n(&astc_ever_used, __ATOMIC_ACQUIRE), 0)) {
+        pthread_mutex_lock(&astc_mu);
+        for (uint32_t i = 0; i < (uint32_t)A(2); i++) cmd_forget(ld64(A(3) + 8ull * i));
+        pthread_mutex_unlock(&astc_mu);
+    }
     ((void (*)(void *, uint64_t, uint32_t, void *))ENT()->host)(P(0), A(1), (uint32_t)A(2), P(3));
 }
 static void pool_release(uint64_t pool, int forget) {   /* astc_mu held */
@@ -1820,32 +1940,42 @@ static void pool_release(uint64_t pool, int forget) {   /* astc_mu held */
     }
 }
 static void h_reset_pool(Ctx *c) {   /* (device, pool, flags) */
-    pthread_mutex_lock(&astc_mu); pool_release(A(1), 0); pthread_mutex_unlock(&astc_mu);
+    if (__builtin_expect(__atomic_load_n(&astc_ever_used, __ATOMIC_ACQUIRE), 0)) {
+        pthread_mutex_lock(&astc_mu); pool_release(A(1), 0); pthread_mutex_unlock(&astc_mu);
+    }
     RET(((VkResult (*)(void *, uint64_t, uint32_t))ENT()->host)(P(0), A(1), (uint32_t)A(2)));
 }
 static void h_destroy_pool(Ctx *c) {   /* (device, pool, pAllocator) */
-    pthread_mutex_lock(&astc_mu); pool_release(A(1), 1); pthread_mutex_unlock(&astc_mu);
+    if (__builtin_expect(__atomic_load_n(&astc_ever_used, __ATOMIC_ACQUIRE), 0)) {
+        pthread_mutex_lock(&astc_mu); pool_release(A(1), 1); pthread_mutex_unlock(&astc_mu);
+    }
     ((void (*)(void *, uint64_t, void *))ENT()->host)(P(0), A(1), NULL);
 }
 static void trk_clear(uint64_t cmd);
 static void h_begin_cmd(Ctx *c) {   /* (cmd, pBeginInfo) */
-    trk_clear(A(0));
-    pthread_mutex_lock(&astc_mu); CmdState *s = cmd_state(A(0), 0); if (s) cmd_release(s); pthread_mutex_unlock(&astc_mu);
+    if (__builtin_expect(mbg_live_now() || fx_on() || __atomic_load_n(&astc_ever_used, __ATOMIC_RELAXED) || dt_np, 0)) trk_clear(A(0));
+    if (__builtin_expect(__atomic_load_n(&astc_ever_used, __ATOMIC_ACQUIRE), 0)) {
+        pthread_mutex_lock(&astc_mu); CmdState *s = cmd_state(A(0), 0); if (s) cmd_release(s); pthread_mutex_unlock(&astc_mu);
+    }
     RET(((VkResult (*)(uint64_t, void *))ENT()->host)(A(0), P(1)));
 }
 static void h_reset_cmd(Ctx *c) {   /* (cmd, flags) */
-    trk_clear(A(0));
-    pthread_mutex_lock(&astc_mu); CmdState *s = cmd_state(A(0), 0); if (s) cmd_release(s); pthread_mutex_unlock(&astc_mu);
+    if (__builtin_expect(mbg_live_now() || fx_on() || __atomic_load_n(&astc_ever_used, __ATOMIC_RELAXED) || dt_np, 0)) trk_clear(A(0));
+    if (__builtin_expect(__atomic_load_n(&astc_ever_used, __ATOMIC_ACQUIRE), 0)) {
+        pthread_mutex_lock(&astc_mu); CmdState *s = cmd_state(A(0), 0); if (s) cmd_release(s); pthread_mutex_unlock(&astc_mu);
+    }
     RET(((VkResult (*)(uint64_t, uint32_t))ENT()->host)(A(0), (uint32_t)A(1)));
 }
 static void h_exec_cmds(Ctx *c) {   /* (primary, count, pSecondaries) */
-    pthread_mutex_lock(&astc_mu);
-    CmdState *s = cmd_state(A(0), 1);
-    for (uint32_t i = 0; i < (uint32_t)A(1); i++) {
-        if (s->nsec == s->capsec) { s->capsec = s->capsec ? s->capsec * 2 : 8; s->secondaries = realloc(s->secondaries, s->capsec * sizeof *s->secondaries); }
-        s->secondaries[s->nsec++] = ld64(A(2) + 8ull * i);
+    if (__builtin_expect(__atomic_load_n(&astc_ever_used, __ATOMIC_ACQUIRE), 0)) {
+        pthread_mutex_lock(&astc_mu);
+        CmdState *s = cmd_state(A(0), 1);
+        for (uint32_t i = 0; i < (uint32_t)A(1); i++) {
+            if (s->nsec == s->capsec) { s->capsec = s->capsec ? s->capsec * 2 : 8; s->secondaries = realloc(s->secondaries, s->capsec * sizeof *s->secondaries); }
+            s->secondaries[s->nsec++] = ld64(A(2) + 8ull * i);
+        }
+        pthread_mutex_unlock(&astc_mu);
     }
-    pthread_mutex_unlock(&astc_mu);
     ((void (*)(uint64_t, uint32_t, void *))ENT()->host)(A(0), (uint32_t)A(1), P(2));
 }
 
@@ -1904,44 +2034,52 @@ static uint8_t *buf_host_ptr(uint64_t buf, uint64_t off, uint64_t *mapped_mem);
  * (default 40) image uploads within one second switch the wait on, it stays on until 3 s after the rate dropped.
  * [graphics] load_sync=0 turns it off. No waiting during normal play. */
 static double load_sync_until, load_sync_win; static int load_sync_n, load_sync_state;
+static volatile int load_sync_hot, load_sync_done_match;
 static double mono(void);
 extern volatile long long rt_hc_wait_us, rt_hc_uploads, rt_hc_astc_us, rt_hc_submits;   /* [hitch] per-frame counters (rt.c) */
 extern void rt_hitch_frame(void);
 static void wait_idle_timed(uint64_t q) { double a = mono(); ((VkResult (*)(uint64_t))get_export("vkQueueWaitIdle"))(q); __atomic_add_fetch(&rt_hc_wait_us, (long long)((mono() - a) * 1e6), __ATOMIC_RELAXED); }
-/* (2026-12-10, stutter after a map loads) The upload rate alone also switched the wait on DURING PLAY: textures keep
- * streaming for minutes after a map comes up (landing, turning, new areas), and every burst of >= 40 uploads/s made
- * each submit wait for the GPU for 3 s - frames of 40-60 ms instead of ~9 ms, again and again in the first minutes of a
- * match (Rebirth: loading sync on/off 10 times; >33 ms frames 4 -> 94 per minute). The race it prevents happens during
- * the map load (progress-2026-11-26-verdansk-blue: waiting "only from Play until in-game" was clean), so the rate now
- * counts only while the front end / loading screen is up (frontend scene state != 0) and for [graphics]
- * load_sync_tail seconds (default 20) after the map's world took over (state 0). */
 static int load_sync_phase(double now) {
     extern uint64_t rt_img_base; static double t0 = -1; static int tail = -1, told;
+#ifdef __APPLE__
+    /* Protect initial map-load uploads without draining the Metal queue on every
+     * streaming burst for 20 seconds into gameplay. */
+    if (tail < 0) tail = atoi(rt_setting("graphics", "load_sync_tail", "2"));
+#else
     if (tail < 0) tail = atoi(rt_setting("graphics", "load_sync_tail", "20"));
+#endif
     if (!rt_img_base) return 1;
     int sv = *(volatile int32_t *)(uintptr_t)(rt_img_base + 0xba11cb8);   /* frontend scene state: 8/9 menus + load, 0 in a match */
-    if (sv != 0) { t0 = -1; told = 0; return 1; }
+    if (sv != 0) { t0 = -1; told = 0; __atomic_store_n(&load_sync_done_match, 0, __ATOMIC_RELAXED); return 1; }
     if (t0 < 0) t0 = now;
     if (now - t0 < tail) return 1;
     if (!told) { told = 1; fprintf(stderr, "[vk] loading sync: map is up (%d s), no more waits for upload bursts in this match\n", tail); fflush(stderr); }
+    __atomic_store_n(&load_sync_done_match, 1, __ATOMIC_RELAXED);
     return 0;
+}
+static inline int load_sync_in_match_done(void) {
+    extern uint64_t rt_img_base;
+    return __atomic_load_n(&load_sync_done_match, __ATOMIC_RELAXED) &&
+           rt_img_base && *(volatile int32_t *)(uintptr_t)(rt_img_base + 0xba11cb8) == 0;
 }
 static void load_sync_upload(void) {   /* astc_mu held */
     static int rate = -1; if (rate < 0) rate = atoi(rt_setting("graphics", "load_sync_rate", "40"));
     double now = mono();
     if (now - load_sync_win > 1.0) { load_sync_win = now; load_sync_n = 0; }
     __atomic_add_fetch(&rt_hc_uploads, 1, __ATOMIC_RELAXED);
-    if (++load_sync_n >= rate && load_sync_phase(now)) load_sync_until = now + 3.0;
+    if (++load_sync_n >= rate && load_sync_phase(now)) { load_sync_until = now + 3.0; __atomic_store_n(&load_sync_hot, 1, __ATOMIC_RELEASE); }
 }
 /* A match is being created (lab_offline.c): keep the loading sync on for the first part of the map load whatever the
  * upload rate is. Verdansk with the base content started its uploads late and came up with the blue shadows again. */
 void rt_load_sync_hold(double seconds) {
-    pthread_mutex_lock(&astc_mu); double t = mono() + seconds; if (t > load_sync_until) load_sync_until = t; pthread_mutex_unlock(&astc_mu);
+    pthread_mutex_lock(&astc_mu); double t = mono() + seconds; if (t > load_sync_until) load_sync_until = t; __atomic_store_n(&load_sync_hot, 1, __ATOMIC_RELEASE); pthread_mutex_unlock(&astc_mu);
 }
 static int load_sync_now(void) {
     static int on = -1; if (on < 0) on = atoi(rt_setting("graphics", "load_sync", "1"));
     if (!on) return 0;
+    if (__builtin_expect(!__atomic_load_n(&load_sync_hot, __ATOMIC_ACQUIRE), 1)) return 0;
     pthread_mutex_lock(&astc_mu); int act = mono() < load_sync_until;
+    if (!act) __atomic_store_n(&load_sync_hot, 0, __ATOMIC_RELEASE);
     if (act != load_sync_state) { static int shown; load_sync_state = act; if (shown < 60) { shown++; fprintf(stderr, "[vk] loading sync %s\n", act ? "on (many uploads)" : "off"); fflush(stderr); } }
     pthread_mutex_unlock(&astc_mu); return act;
 }
@@ -1980,6 +2118,11 @@ static void upchk_submit(uint64_t cmd, int phase) {   /* phase 0: just before th
 }
 static void h_copy_buf_to_img(Ctx *c) {   /* (cmd, srcBuffer, dstImage, dstLayout, regionCount, pRegions) */
     typedef void (*PFN)(uint64_t, uint64_t, uint64_t, uint32_t, uint32_t, void *);
+    if (__builtin_expect(!__atomic_load_n(&astc_ever_used, __ATOMIC_ACQUIRE) && !upchk_on() && !img1d_n && load_sync_in_match_done(), 1)) {
+        __atomic_add_fetch(&rt_hc_uploads, 1, __ATOMIC_RELAXED);
+        ((PFN)ENT()->host)(A(0), A(1), A(2), (uint32_t)A(3), (uint32_t)A(4), P(5));
+        return;
+    }
     pthread_mutex_lock(&astc_mu);
     load_sync_upload();
     ConvImg *ci = hm_get(&m_img, A(2));
@@ -2063,6 +2206,10 @@ static int vt_copy_decode(uint64_t cmd, uint64_t src, uint32_t sl, uint64_t dst,
 /* VkImageCopy (68 bytes): srcSubresource 0 (mip 4), srcOffset 16, dstSubresource 28 (mip 32), dstOffset 44, extent 56 */
 static void h_copy_img(Ctx *c) {   /* (cmd, srcImage, srcLayout, dstImage, dstLayout, regionCount, pRegions) */
     typedef void (*PFN)(uint64_t, uint64_t, uint32_t, uint64_t, uint32_t, uint32_t, void *);
+    if (__builtin_expect(!__atomic_load_n(&astc_ever_used, __ATOMIC_ACQUIRE) && !img1d_n, 1)) {
+        ((PFN)ENT()->host)(A(0), A(1), (uint32_t)A(2), A(3), (uint32_t)A(4), (uint32_t)A(5), P(6));
+        return;
+    }
     pthread_mutex_lock(&astc_mu); ConvImg *si = hm_get(&m_img, A(1)), *di = hm_get(&m_img, A(3)); ConvImg s0, d0;
     if (si) s0 = *si; if (di) d0 = *di;
     pthread_mutex_unlock(&astc_mu);
@@ -2106,7 +2253,12 @@ static void h_copy_img(Ctx *c) {   /* (cmd, srcImage, srcLayout, dstImage, dstLa
 }
 static void h_pipeline_barrier(Ctx *c) {   /* (cmd, srcStage, dstStage, depFlags, memCount, pMem, bufCount, pBuf, imgCount, pImg): logging only */
     uint64_t a8 = ld64(c->sp), a9 = ld64(c->sp + 8);
-    { static long ncall, nimg, nbad; long k = __atomic_add_fetch(&ncall, 1, __ATOMIC_RELAXED); __atomic_add_fetch(&nimg, (long)(uint32_t)a8, __ATOMIC_RELAXED);
+    static long ncall, nimg, nbad;
+    if (__builtin_expect(ncall > 3 && !mbg_hsrc && !tl_fx_mvdisp && (!img1d_n || !img1d_log()), 1)) {
+        ((void (*)(uint64_t, uint32_t, uint32_t, uint32_t, uint32_t, void *, uint32_t, void *, uint32_t, void *))ENT()->host)(A(0), (uint32_t)A(1), (uint32_t)A(2), (uint32_t)A(3), (uint32_t)A(4), P(5), (uint32_t)A(6), P(7), (uint32_t)a8, (void *)(uintptr_t)a9);
+        return;
+    }
+    { long k = __atomic_add_fetch(&ncall, 1, __ATOMIC_RELAXED); __atomic_add_fetch(&nimg, (long)(uint32_t)a8, __ATOMIC_RELAXED);
       for (uint32_t i = 0; i < (uint32_t)a8; i++) { const uint8_t *b = (const uint8_t *)(uintptr_t)(a9 + 72ull * i);
           if (!*(const uint32_t *)(b + 56) || !*(const uint32_t *)(b + 64) || !*(const uint32_t *)(b + 48)) { long nb = __atomic_add_fetch(&nbad, 1, __ATOMIC_RELAXED);
               if (nb <= 10) fprintf(stderr, "[vk] image barrier with an empty range: image %#llx layout %u -> %u aspect %#x mips %u+%u layers %u+%u\n", (unsigned long long)*(const uint64_t *)(b + 40), *(const uint32_t *)(b + 24), *(const uint32_t *)(b + 28), *(const uint32_t *)(b + 48), *(const uint32_t *)(b + 52), *(const uint32_t *)(b + 56), *(const uint32_t *)(b + 60), *(const uint32_t *)(b + 64)); } }
@@ -2495,10 +2647,16 @@ static void trk_clear(uint64_t cmd) { Trk *t = trk_get(cmd); if (t) memset(t, 0,
 static void trk_compute_pipe(uint64_t cmd, uint64_t pipe) { Trk *t = trk_get(cmd); if (t) t->cpipe = pipe; }
 static uint64_t trk_cpipe(uint64_t cmd) { Trk *t = trk_get(cmd); return t ? t->cpipe : 0; }
 static void h_bind_desc_sets(Ctx *c) {   /* (cmd, bindPoint, layout, firstSet, setCount, pSets, dynCount, pDyn) */
+    uint32_t bp = (uint32_t)A(1);
     ((void (*)(uint64_t, uint32_t, uint64_t, uint32_t, uint32_t, const void *, uint32_t, const void *))ENT()->host)
-        (A(0), (uint32_t)A(1), A(2), (uint32_t)A(3), (uint32_t)A(4), P(5), (uint32_t)A(6), P(7));
-    if ((uint32_t)A(1) == 0) { trk_graphics_sets(A(0), A(2), (uint32_t)A(3), (uint32_t)A(4), P(5), (uint32_t)A(6), P(7)); return; }   /* graphics: for the menu picture */
-    if ((uint32_t)A(1) != 1) return;                                    /* compute only (graphics is not disturbed) */
+        (A(0), bp, A(2), (uint32_t)A(3), (uint32_t)A(4), P(5), (uint32_t)A(6), P(7));
+    if (bp == 0) {
+        if (__builtin_expect(!mbg_live_now() && !fx_on(), 1)) return;
+        trk_graphics_sets(A(0), A(2), (uint32_t)A(3), (uint32_t)A(4), P(5), (uint32_t)A(6), P(7));
+        return;
+    }
+    if (bp != 1) return;                                                /* compute only (graphics is not disturbed) */
+    if (__builtin_expect(!__atomic_load_n(&astc_ever_used, __ATOMIC_RELAXED) && !mbg_live_now() && !fx_on(), 1)) return;
     uint32_t n = (uint32_t)A(4), nd = (uint32_t)A(6), first = (uint32_t)A(3);
     Trk *t = trk_get(A(0)); if (!t || n > 8 || nd > 16) return;
     for (int i = 0; i < t->nsb; ) { if (t->sb[i].first == first) { memmove(&t->sb[i], &t->sb[i + 1], (size_t)(t->nsb - i - 1) * sizeof *t->sb); t->nsb--; } else i++; }
@@ -2508,6 +2666,7 @@ static void h_bind_desc_sets(Ctx *c) {   /* (cmd, bindPoint, layout, firstSet, s
 }
 static void h_push_consts(Ctx *c) {   /* (cmd, layout, stageFlags, offset, size, pValues) */
     ((void (*)(uint64_t, uint64_t, uint32_t, uint32_t, uint32_t, const void *))ENT()->host)(A(0), A(1), (uint32_t)A(2), (uint32_t)A(3), (uint32_t)A(4), P(5));
+    if (__builtin_expect(!__atomic_load_n(&astc_ever_used, __ATOMIC_RELAXED) && !mbg_live_now() && !fx_on(), 1)) return;
     uint32_t off = (uint32_t)A(3), sz = (uint32_t)A(4);
     if (off >= 32 || !sz) return;                                       /* only what our 32-byte push can overwrite */
     Trk *t = trk_get(A(0)); if (!t) return;
@@ -2540,7 +2699,23 @@ static void trk_restore(uint64_t cmd) {
 #include "menu_bg/mbg_spv.h"
 struct MbgRp { uint64_t rp, ours, pipe, pipe2; uint32_t na, fmt[2], samples[2], fin[2]; int ci, di; };   /* one per attachment signature */
 static MbgRp mbg_rps[8]; static int mbg_nrp; static pthread_mutex_t mbg_mu = PTHREAD_MUTEX_INITIALIZER;
-static struct { uint64_t rp; int sig; } mbg_cand[1024]; static int mbg_ncand; static long long mbg_nnote;   /* the game creates these passes over and over: last 1024 handles */
+/* MoltenVK recycles render-pass addresses aggressively. A pass once used for HDR
+ * may next be a tonemap or UI pass. Only live handles may select a pipeline. */
+static HMap m_mbgscene, m_mbgldr, m_mbgfb, m_mbgview;
+static long long mbg_nnote;
+static void h_destroy_render_pass(Ctx *c) {
+    pthread_mutex_lock(&mbg_mu);
+    hm_del(&m_mbgscene, A(1));
+    hm_del(&m_mbgldr, A(1));
+    pthread_mutex_unlock(&mbg_mu);
+    h_generic(c);
+}
+static MbgRp *mbg_scene_for(uint64_t rp) {
+    pthread_mutex_lock(&mbg_mu);
+    MbgRp *r = hm_get(&m_mbgscene, rp);
+    pthread_mutex_unlock(&mbg_mu);
+    return r;
+}
 static void mbg_rp_note(uint64_t rp, uint64_t ci, int v2) {   /* at vkCreateRenderPass: remember scene-shading-like passes */
     uint32_t na = ld32(ci + 20); uint64_t at = ld64(ci + 24); if (na != 2 || !at) return;
     MbgRp r; memset(&r, 0, sizeof r); r.rp = rp; r.na = 2; r.ci = -1; r.di = -1;
@@ -2554,10 +2729,9 @@ static void mbg_rp_note(uint64_t rp, uint64_t ci, int v2) {   /* at vkCreateRend
     pthread_mutex_lock(&mbg_mu);
     for (int i = 0; i < mbg_nrp; i++) if (!memcmp(mbg_rps[i].fmt, r.fmt, 8) && !memcmp(mbg_rps[i].fin, r.fin, 8) && mbg_rps[i].ci == r.ci) sig = i;
     if (sig < 0 && mbg_nrp < 8) { sig = mbg_nrp; mbg_rps[mbg_nrp++] = r; }
-    if (sig >= 0) { int k = -1; for (int j = 1; j <= 1024 && j <= mbg_ncand; j++) { int i = (mbg_ncand - j) % 1024; if (mbg_cand[i].rp == rp) { k = i; break; } }
-                    if (k < 0) { k = mbg_ncand % 1024; mbg_ncand++; } mbg_cand[k].rp = rp; mbg_cand[k].sig = sig; }
+    if (sig >= 0) hm_put(&m_mbgscene, rp, &mbg_rps[sig]);
     pthread_mutex_unlock(&mbg_mu);
-    if (mbg_nnote++ < 4) fprintf(stderr, "[menubg] scene pass candidate: render pass %llx (colour %u, depth %u, final layouts %u / %u)\n", (unsigned long long)rp, r.fmt[r.ci], r.fmt[r.di], r.fin[r.ci], r.fin[r.di]); fflush(stderr);
+    if (mbg_nnote++ < 4) { fprintf(stderr, "[menubg] scene pass candidate: render pass %llx (colour %u, depth %u, final layouts %u / %u)\n", (unsigned long long)rp, r.fmt[r.ci], r.fmt[r.di], r.fin[r.ci], r.fin[r.di]); fflush(stderr); }
 }
 static int mbg_live_gen = -1, mbg_live, mbg_which, mbg_mode = 1; static int mbg_exact = 1; static float mbg_exact_gain = 1.0f; static float mbg_z = 0.01f, mbg_gain = 3.5f;
 static void mbg_settings(void) {
@@ -2569,7 +2743,16 @@ static void mbg_settings(void) {
     mbg_z = (float)atof(rt_setting("ui", "menu_bg_depth", "0.01"));
     { int zk = atoi(rt_setting("ui", "menu_bg_zk", "10")); if (zk > 0) mbg_z = (float)zk / 100000.0f; }   /* finer: depth in 1/100000 */ mbg_gain = (float)atof(rt_setting("ui", "menu_bg_gain", "3.5"));
 }
-static int mbg_live_now(void) { mbg_settings(); return mbg_live; }
+static int mbg_live_now(void) {
+    mbg_settings();
+#ifdef WZM_IOS
+    /* The old menu Lua VM can leave menu_bg_live set while the match VM starts. */
+    extern int rt_in_frontend(void);
+    return mbg_live && rt_in_frontend();
+#else
+    return mbg_live;
+#endif
+}
 static uint8_t *mbg_pic; static uint32_t mbg_pw, mbg_ph; static int mbg_pic_tried;
 static int mbg_load_pic(void) {
     if (mbg_pic) return 1; if (mbg_pic_tried) return 0; mbg_pic_tried = 1;
@@ -2620,6 +2803,7 @@ static int mbg_init(void) {
     if (((VkResult (*)(void *, uint64_t, uint64_t, uint64_t))GVK("vkBindBufferMemory"))(dev, mbg_sbuf, mbg_smem, 0) != 0) FAIL("bind staging");
     void *p = NULL; if (((VkResult (*)(void *, uint64_t, uint64_t, uint64_t, uint32_t, void **))GVK("vkMapMemory"))(dev, mbg_smem, 0, ~0ull, 0, &p) != 0 || !p) FAIL("map staging");
     memcpy(p, mbg_pic, sz); ((void (*)(void *, uint64_t))GVK("vkUnmapMemory"))(dev, mbg_smem);
+    free(mbg_pic); mbg_pic = NULL;  /* staging owns the only CPU copy needed for upload */
     uint8_t b0[24]; memset(b0, 0, sizeof b0); *(uint32_t *)(b0 + 4) = 1; *(uint32_t *)(b0 + 8) = 1; *(uint32_t *)(b0 + 12) = 0x10;   /* combined image sampler, fragment */
     uint8_t li[32]; memset(li, 0, sizeof li); *(int32_t *)li = 32; *(uint32_t *)(li + 20) = 1; *(uint64_t *)(li + 24) = (uint64_t)(uintptr_t)b0;
     if (((PFN_GCreate)GVK("vkCreateDescriptorSetLayout"))(dev, li, NULL, &mbg_dsl) != 0) FAIL("set layout");
@@ -2713,8 +2897,8 @@ static void mbg_draw(uint64_t cmd, uint64_t pipe, const uint32_t *area) {   /* i
  * after it, the picture is the pass's first draw, with depth write, so the room drawn behind it fails the depth test and
  * gear drawn without depth write (see-through parts) still lands on top. Returns the signature, or NULL. */
 static MbgRp *mbg_pre_begin(uint64_t cmd, uint64_t rp, uint32_t w, uint32_t contents) {
-    mbg_settings(); if (!mbg_live || mbg_mode != 1 || w < 640 || contents != 0) return NULL;
-    MbgRp *r = NULL; pthread_mutex_lock(&mbg_mu); for (int j = 1; j <= 1024 && j <= mbg_ncand; j++) { int i = (mbg_ncand - j) % 1024; if (mbg_cand[i].rp == rp) { r = &mbg_rps[mbg_cand[i].sig]; break; } } pthread_mutex_unlock(&mbg_mu);
+    if (!mbg_live_now() || mbg_mode != 1 || w < 640 || contents != 0) return NULL;
+    MbgRp *r = mbg_scene_for(rp);
     if (!r || !mbg_init() || !mbg_rp_ready(r) || !r->pipe2) return NULL;
     mbg_upload(cmd);
     return r;
@@ -2724,21 +2908,17 @@ static void mbg_in_pass(uint64_t cmd, MbgRp *r, const uint32_t *area) {
     trk_restore_gfx(cmd); trk_restore(cmd);
     if (mbg_draws++ < 3) { fprintf(stderr, "[menubg] picture drawn first in the scene pass (depth %g, gain %g, area %ux%u)\n", mbg_z, mbg_gain, area[2], area[3]); fflush(stderr); }
 }
-/* ---- the picture again after the game's tonemapping ([ui] menu_bg_exact=1): same brightness as the file ----
- * The scene pass (HDR) goes through the game's exposure / tonemapping, which changes the picture's brightness and
- * depends on the whole scene. So, at the end of the scene pass, its depth (D32S8, layout DEPTH_STENCIL_ATTACHMENT) is
- * copied into an image of ours; at the end of the next single-attachment RGBA8 pass of the same size (the tonemap pass),
- * a render pass of ours on {its colour target, our depth copy} draws the picture's own pixels where the depth is the
- * background (GEQUAL against menu_bg_depth, which the scene pass draw wrote), the operator (nearer) keeps the game's
- * pixels. Needs the views behind framebuffers (vkCreateFramebuffer / vkCreateImageView notes). */
+/* ---- the picture again after the game's tonemapping ([ui] menu_bg_exact=1) ----
+ * Compare the HDR color to the initial picture to exclude the operator and gear.
+ * Only the remaining background pixels bypass scene exposure (bg_ldr.frag). */
 typedef struct { uint64_t view, image; uint32_t fmt; } MbgView;
-static int mbg_nview;
 typedef struct { uint64_t fb; uint64_t v[4]; uint32_t n, w, h; } MbgFb;
-static MbgFb mbg_fbs[1024]; static int mbg_nfb;
-static HMap m_mbgview;   /* every image view -> its image and format (views are created once; a ring lost the early ones) */
 static void mbg_view_note(uint64_t view, uint64_t image, uint32_t fmt) {
+    /* Only the HDR, LDR and depth attachments are inspected by the menu and FSR.
+     * In particular don't allocate an entry for every streamed ASTC texture. */
+    if (fmt != 122 && fmt != 37 && fmt != 43 && fmt != 44 && fmt != 50 && fmt != 126 && fmt != 129 && fmt != 130) return;
     MbgView *v = malloc(sizeof *v); if (!v) return; v->view = view; v->image = image; v->fmt = fmt;
-    pthread_mutex_lock(&mbg_mu); free(hm_del(&m_mbgview, view)); hm_put(&m_mbgview, view, v); mbg_nview++; pthread_mutex_unlock(&mbg_mu);
+    pthread_mutex_lock(&mbg_mu); free(hm_del(&m_mbgview, view)); hm_put(&m_mbgview, view, v); pthread_mutex_unlock(&mbg_mu);
 }
 static int mbg_view_find(uint64_t view, uint64_t *image, uint32_t *fmt) {
     int ok = 0; pthread_mutex_lock(&mbg_mu);
@@ -2747,21 +2927,28 @@ static int mbg_view_find(uint64_t view, uint64_t *image, uint32_t *fmt) {
 }
 static int mbg_fb_find(uint64_t fb, MbgFb *out) {
     int ok = 0; pthread_mutex_lock(&mbg_mu);
-    for (int j = 1; j <= 1024 && j <= mbg_nfb; j++) { int i = (mbg_nfb - j) % 1024; if (mbg_fbs[i].fb == fb) { *out = mbg_fbs[i]; ok = 1; break; } }   /* newest first: handles get reused */
+    MbgFb *f = hm_get(&m_mbgfb, fb);
+    if (f) { *out = *f; ok = 1; }
     pthread_mutex_unlock(&mbg_mu); return ok;
+}
+static void h_destroy_framebuffer(Ctx *c) {
+    pthread_mutex_lock(&mbg_mu);
+    free(hm_del(&m_mbgfb, A(1)));
+    pthread_mutex_unlock(&mbg_mu);
+    h_generic(c);
 }
 static void h_create_framebuffer(Ctx *c) {   /* (device, VkFramebufferCreateInfo: flags 16, renderPass 24, count 32, pAttachments 40, width 48, height 52) */
     h_generic(c);
     if (c->x[0] != 0) return;
     uint64_t ci = A(1); uint32_t fl = ld32(ci + 16), n = ld32(ci + 32); uint64_t at = ld64(ci + 40);
     if ((fl & 1) || n == 0 || n > 4 || !at) return;
-    MbgFb f; memset(&f, 0, sizeof f); f.fb = ld64(A(3)); f.n = n; f.w = ld32(ci + 48); f.h = ld32(ci + 52);
-    for (uint32_t i = 0; i < n; i++) f.v[i] = ld64(at + 8ull * i);
-    pthread_mutex_lock(&mbg_mu); mbg_fbs[mbg_nfb % 1024] = f; mbg_nfb++; pthread_mutex_unlock(&mbg_mu);
+    MbgFb *f = calloc(1, sizeof *f); if (!f) return;
+    f->fb = ld64(A(3)); f->n = n; f->w = ld32(ci + 48); f->h = ld32(ci + 52);
+    for (uint32_t i = 0; i < n; i++) f->v[i] = ld64(at + 8ull * i);
+    pthread_mutex_lock(&mbg_mu); free(hm_del(&m_mbgfb, f->fb)); hm_put(&m_mbgfb, f->fb, f); pthread_mutex_unlock(&mbg_mu);
 }
 typedef struct { uint32_t fmt, fin; uint64_t ours, pipe; } MbgLdr;     /* tonemap-like passes by signature */
 static MbgLdr mbg_ldrs[8]; static int mbg_nldr;
-static struct { uint64_t rp; int sig; } mbg_lcand[1024]; static int mbg_nlcand;
 static struct { uint64_t rp; uint32_t na, f[3]; } mbg_allrp[4096]; static int mbg_nall;   /* diagnostics */
 static void mbg_ldr_note(uint64_t rp, uint64_t ci, int v2) {
     uint32_t na = ld32(ci + 20); uint64_t at = ld64(ci + 24);
@@ -2775,8 +2962,7 @@ static void mbg_ldr_note(uint64_t rp, uint64_t ci, int v2) {
     int sig = -1; for (int i = 0; i < mbg_nldr; i++) if (mbg_ldrs[i].fmt == f && mbg_ldrs[i].fin == fin) sig = i;
     if (sig < 0 && mbg_nldr < 8) { sig = mbg_nldr++; memset(&mbg_ldrs[sig], 0, sizeof mbg_ldrs[sig]); mbg_ldrs[sig].fmt = f; mbg_ldrs[sig].fin = fin;
         fprintf(stderr, "[menubg] tonemap pass candidate: format %u, final layout %u\n", f, fin); fflush(stderr); }
-    if (sig >= 0) { int k = -1; for (int i = 0; i < 1024 && i < mbg_nlcand; i++) if (mbg_lcand[i].rp == rp) k = i;
-                    if (k < 0) { k = mbg_nlcand % 1024; mbg_nlcand++; } mbg_lcand[k].rp = rp; mbg_lcand[k].sig = sig; }
+    if (sig >= 0) hm_put(&m_mbgldr, rp, &mbg_ldrs[sig]);
     pthread_mutex_unlock(&mbg_mu);
 }
 static uint32_t mbg_hw, mbg_hh, mbg_hfmt; static int mbg_hstate;   /* the scene colour image, read in place (no copy) */
@@ -2785,6 +2971,30 @@ static struct { uint64_t img, view, set; uint32_t lay; } mbg_hsets[16]; static i
 static uint32_t mbg_pw2, mbg_ph2;
 static volatile uint64_t mbg_hsrc; static volatile uint32_t mbg_hlay;   /* the game's scene colour image and its layout (from the game's barriers) */
 static struct { uint64_t cview, fb; uint32_t sig; } mbg_lfbs[16]; static int mbg_nlfb;
+/* Our reads and draws use the same command buffers as the game's attachments.
+ * Retire dependent views/framebuffers before the source handle can be reused
+ * by a resize or the next trip back from a match. The descriptor pool has a
+ * fixed size, so keep the vacated sets and rewrite them on the next use. */
+static void mbg_forget_image(uint64_t img) {
+    if (!img) return;
+    pthread_mutex_lock(&mbg_mu);
+    if (img == mbg_hsrc) { mbg_hsrc = 0; mbg_pend = 0; }
+    for (int i = 0; i < mbg_nhsets; i++) if (mbg_hsets[i].img == img) {
+        ((void (*)(void *, uint64_t, void *))GVK("vkDestroyImageView"))(last_device, mbg_hsets[i].view, NULL);
+        mbg_hsets[i].img = 0; mbg_hsets[i].view = 0;
+    }
+    pthread_mutex_unlock(&mbg_mu);
+}
+static void mbg_forget_view(uint64_t view) {
+    if (!view) return;
+    pthread_mutex_lock(&mbg_mu);
+    free(hm_del(&m_mbgview, view));
+    for (int i = mbg_nlfb - 1; i >= 0; i--) if (mbg_lfbs[i].cview == view) {
+        ((void (*)(void *, uint64_t, void *))GVK("vkDestroyFramebuffer"))(last_device, mbg_lfbs[i].fb, NULL);
+        mbg_lfbs[i] = mbg_lfbs[--mbg_nlfb];
+    }
+    pthread_mutex_unlock(&mbg_mu);
+}
 static void mbg_barrier(uint64_t cmd, uint64_t img, uint32_t aspect, uint32_t from, uint32_t to, uint32_t sa, uint32_t da, uint32_t ss, uint32_t ds) {
     uint8_t b[72]; memset(b, 0, sizeof b); *(int32_t *)b = 45; *(uint32_t *)(b + 16) = sa; *(uint32_t *)(b + 20) = da; *(uint32_t *)(b + 24) = from; *(uint32_t *)(b + 28) = to;
     *(uint32_t *)(b + 32) = ~0u; *(uint32_t *)(b + 36) = ~0u; *(uint64_t *)(b + 40) = img; *(uint32_t *)(b + 48) = aspect; *(uint32_t *)(b + 56) = 1; *(uint32_t *)(b + 64) = 1;
@@ -2817,21 +3027,28 @@ static int mbg_hdr_copy_ready(uint32_t w, uint32_t h, uint32_t fmt) {
     return 1;
 }
 /* a descriptor set {picture, view of the game's scene colour image in layout lay}, one per image / layout */
-static uint64_t mbg_set_for(uint64_t img, uint32_t lay) {
+static uint64_t mbg_set_for(uint64_t img, uint32_t lay) {   /* mbg_mu held */
+    if (!img) return 0;
     for (int i = 0; i < mbg_nhsets; i++) if (mbg_hsets[i].img == img && mbg_hsets[i].lay == lay) return mbg_hsets[i].set;
-    if (mbg_nhsets >= 16) return 0;
-    void *dev = last_device; uint64_t view = 0, set = 0;
+    int slot = 0;
+    while (slot < mbg_nhsets && mbg_hsets[slot].img) slot++;
+    if (slot >= 16) return 0;
+    void *dev = last_device; uint64_t view = 0, set = mbg_hsets[slot].set;
     uint8_t vc[80]; memset(vc, 0, sizeof vc); *(int32_t *)vc = 15; *(uint64_t *)(vc + 24) = img; *(uint32_t *)(vc + 32) = 1; *(uint32_t *)(vc + 36) = mbg_hfmt;
     *(uint32_t *)(vc + 56) = 1; *(uint32_t *)(vc + 64) = 1; *(uint32_t *)(vc + 72) = 1;
     if (((PFN_GCreate)GVK("vkCreateImageView"))(dev, vc, NULL, &view) != 0) { fprintf(stderr, "[menubg] view of the scene colour failed\n"); return 0; }
     uint8_t asi[40]; memset(asi, 0, sizeof asi); *(int32_t *)asi = 34; *(uint64_t *)(asi + 16) = mbg_pool2; *(uint32_t *)(asi + 24) = 1; *(uint64_t *)(asi + 32) = (uint64_t)(uintptr_t)&mbg_dsl2;
-    if (((VkResult (*)(void *, void *, uint64_t *))GVK("vkAllocateDescriptorSets"))(dev, asi, &set) != 0) { fprintf(stderr, "[menubg] descriptor set failed\n"); return 0; }
+    if (!set && ((VkResult (*)(void *, void *, uint64_t *))GVK("vkAllocateDescriptorSets"))(dev, asi, &set) != 0) {
+        ((void (*)(void *, uint64_t, void *))GVK("vkDestroyImageView"))(dev, view, NULL);
+        fprintf(stderr, "[menubg] descriptor set failed\n"); return 0;
+    }
     uint8_t dii[2][24]; *(uint64_t *)dii[0] = mbg_samp; *(uint64_t *)(dii[0] + 8) = mbg_view; *(uint32_t *)(dii[0] + 16) = 5;
     *(uint64_t *)dii[1] = mbg_samp; *(uint64_t *)(dii[1] + 8) = view; *(uint32_t *)(dii[1] + 16) = lay;
     uint8_t wr[2][64]; memset(wr, 0, sizeof wr);
     for (int i = 0; i < 2; i++) { *(int32_t *)wr[i] = 35; *(uint64_t *)(wr[i] + 16) = set; *(uint32_t *)(wr[i] + 24) = (uint32_t)i; *(uint32_t *)(wr[i] + 32) = 1; *(uint32_t *)(wr[i] + 36) = 1; *(uint64_t *)(wr[i] + 40) = (uint64_t)(uintptr_t)dii[i]; }
     ((void (*)(void *, uint32_t, void *, uint32_t, void *))GVK("vkUpdateDescriptorSets"))(dev, 2, wr, 0, NULL);
-    mbg_hsets[mbg_nhsets].img = img; mbg_hsets[mbg_nhsets].view = view; mbg_hsets[mbg_nhsets].set = set; mbg_hsets[mbg_nhsets].lay = lay; mbg_nhsets++;
+    mbg_hsets[slot].img = img; mbg_hsets[slot].view = view; mbg_hsets[slot].set = set; mbg_hsets[slot].lay = lay;
+    if (slot == mbg_nhsets) mbg_nhsets++;
     fprintf(stderr, "[menubg] scene colour image %llx read in layout %u\n", (unsigned long long)img, lay); fflush(stderr);
     return set;
 }
@@ -2902,20 +3119,23 @@ static void mbg_barrier_note2(uint64_t img, uint32_t from, uint32_t to, int v2) 
 }
 static void mbg_barrier_note(uint64_t img, uint32_t layout) { mbg_barrier_note2(img, ~0u, layout, 0); }
 static void h_pipeline_barrier2(Ctx *c) {   /* (cmd, VkDependencyInfo*: imageMemoryBarrierCount 48, pImageMemoryBarriers 56; VkImageMemoryBarrier2 96 bytes: old 48, new 52, image 64) */
-    uint64_t di = A(1);
-    if (di) { uint32_t n = ld32(di + 48); uint64_t b = ld64(di + 56);
-        for (uint32_t i = 0; b && i < n; i++) mbg_barrier_note2(ld64(b + 96ull * i + 64), ld32(b + 96ull * i + 48), ld32(b + 96ull * i + 52), 1); }
-    h_generic(c);
+    if (__builtin_expect(mbg_hsrc || tl_fx_mvdisp, 0)) {
+        uint64_t di = A(1);
+        if (di) { uint32_t n = ld32(di + 48); uint64_t b = ld64(di + 56);
+            for (uint32_t i = 0; b && i < n; i++) mbg_barrier_note2(ld64(b + 96ull * i + 64), ld32(b + 96ull * i + 48), ld32(b + 96ull * i + 52), 1); }
+    }
+    ((void (*)(uint64_t, void *))ENT()->host)(A(0), P(1));
 }
 /* at the end of a single RGBA8 pass: if it follows the scene pass and has its size, the picture's own pixels */
 static int mbg_ldr_sig(uint64_t rp) {
-    int sig = -1; pthread_mutex_lock(&mbg_mu);
-    for (int j = 1; j <= 1024 && j <= mbg_nlcand; j++) { int i = (mbg_nlcand - j) % 1024; if (mbg_lcand[i].rp == rp) { sig = mbg_lcand[i].sig; break; } }
-    pthread_mutex_unlock(&mbg_mu); return sig;
+    pthread_mutex_lock(&mbg_mu);
+    MbgLdr *l = hm_get(&m_mbgldr, rp);
+    pthread_mutex_unlock(&mbg_mu);
+    return l ? (int)(l - mbg_ldrs) : -1;
 }
 static void mbg_ldr_end(uint64_t cmd, uint64_t rp, uint64_t fb, const uint32_t *area) {
     if (mbg_pend != 2 || !mbg_exact) return;
-    int sig = -1; pthread_mutex_lock(&mbg_mu); for (int j = 1; j <= 1024 && j <= mbg_nlcand; j++) { int i = (mbg_nlcand - j) % 1024; if (mbg_lcand[i].rp == rp) { sig = mbg_lcand[i].sig; break; } } pthread_mutex_unlock(&mbg_mu);
+    int sig = mbg_ldr_sig(rp);
     static int nlog;
     if (sig < 0) { if (WZM_DEV && nlog < 12) { nlog++; uint32_t na = 99, f0 = 0, f1 = 0, f2 = 0;
         pthread_mutex_lock(&mbg_mu); for (int i = 0; i < 4096 && i < mbg_nall; i++) if (mbg_allrp[i].rp == rp) { na = mbg_allrp[i].na; f0 = mbg_allrp[i].f[0]; f1 = mbg_allrp[i].f[1]; f2 = mbg_allrp[i].f[2]; } pthread_mutex_unlock(&mbg_mu);
@@ -2926,16 +3146,19 @@ static void mbg_ldr_end(uint64_t cmd, uint64_t rp, uint64_t fb, const uint32_t *
     MbgLdr *l = &mbg_ldrs[sig]; if (!mbg_ldr_ready(l)) return;
     uint32_t hl = mbg_hlay;
     if (hl != 5 && hl != 1 && hl != 1000314000) { static int n; if (n++ < 3) { fprintf(stderr, "[menubg] scene colour in layout %u at the tonemap pass: not drawn\n", hl); fflush(stderr); } return; }
-    uint64_t hset = mbg_set_for(mbg_hsrc, hl); if (!hset) return;
+    pthread_mutex_lock(&mbg_mu);
+    uint64_t src = mbg_hsrc, hset = mbg_set_for(src, hl);
     uint64_t ofb = 0;
     for (int i = 0; i < mbg_nlfb; i++) if (mbg_lfbs[i].cview == f.v[0] && mbg_lfbs[i].sig == (uint32_t)sig) ofb = mbg_lfbs[i].fb;
-    if (!ofb) {
+    if (hset && !ofb && mbg_nlfb < 16) {
         uint64_t views[1] = { f.v[0] };
         uint8_t fc[64]; memset(fc, 0, sizeof fc); *(int32_t *)fc = 37; *(uint64_t *)(fc + 24) = l->ours; *(uint32_t *)(fc + 32) = 1; *(uint64_t *)(fc + 40) = (uint64_t)(uintptr_t)views;
         *(uint32_t *)(fc + 48) = f.w; *(uint32_t *)(fc + 52) = f.h; *(uint32_t *)(fc + 56) = 1;
-        if (((PFN_GCreate)GVK("vkCreateFramebuffer"))(last_device, fc, NULL, &ofb) != 0) return;
-        if (mbg_nlfb < 16) { mbg_lfbs[mbg_nlfb].cview = f.v[0]; mbg_lfbs[mbg_nlfb].fb = ofb; mbg_lfbs[mbg_nlfb].sig = (uint32_t)sig; mbg_nlfb++; }
+        if (((PFN_GCreate)GVK("vkCreateFramebuffer"))(last_device, fc, NULL, &ofb) != 0) ofb = 0;
+        if (ofb) { mbg_lfbs[mbg_nlfb].cview = f.v[0]; mbg_lfbs[mbg_nlfb].fb = ofb; mbg_lfbs[mbg_nlfb].sig = (uint32_t)sig; mbg_nlfb++; }
     }
+    pthread_mutex_unlock(&mbg_mu);
+    if (!hset || !ofb) return;
     uint32_t ar[4] = { 0, 0, f.w, f.h };
     uint8_t bi[64]; memset(bi, 0, sizeof bi); *(int32_t *)bi = 43; *(uint64_t *)(bi + 16) = l->ours; *(uint64_t *)(bi + 24) = ofb; memcpy(bi + 32, ar, 16);
     ((void (*)(uint64_t, void *, uint32_t))GVK("vkCmdBeginRenderPass"))(cmd, bi, 0);
@@ -2951,7 +3174,7 @@ static void mbg_ldr_end(uint64_t cmd, uint64_t rp, uint64_t fb, const uint32_t *
     /* the game's next barrier on its scene colour only waits for its own readers (compute / the tonemap pass): make
      * everything after this wait for our fragment-shader reads, or the next frame's scene pass overwrites it while we
      * still read it (the picture showed through the operator in speckles) */
-    mbg_barrier(cmd, mbg_hsrc, 0x1, hl, hl, 0x20, 0, 0x80, 0x10000);
+    mbg_barrier(cmd, src, 0x1, hl, hl, 0x20, 0, 0x80, 0x10000);
     trk_restore_gfx(cmd); trk_restore(cmd);
     if (mbg_ldraws++ < 3) { fprintf(stderr, "[menubg] picture drawn over the tonemapped image (%ux%u, format %u)\n", f.w, f.h, l->fmt); fflush(stderr); }
 }
@@ -2960,14 +3183,14 @@ static void mbg_after_end(uint64_t cmd) {   /* right after the game's vkCmdEndRe
     if (WZM_DEV && ++tot % 20000 == 0) { fprintf(stderr, "[menubg] ends %lld: other cmd %lld, not live %lld, small %lld, not a scene pass %lld, not ready %lld, drawn %lld\n", tot, why[0], why[1], why[2], why[3], why[4], mbg_draws); fflush(stderr); }
     if (tl_mbg_cmd != cmd || !tl_mbg_rp) { why[0]++; return; }
     uint64_t rp = tl_mbg_rp, fb = tl_mbg_fb; tl_mbg_rp = 0;
-    mbg_settings(); if (!mbg_live) { why[1]++; return; }
+    if (!mbg_live_now()) { mbg_pend = 0; why[1]++; return; }
     if (tl_mbg_area[2] < 640) { why[2]++; if (WZM_DEV && mbg_pend) { static int ns; if (ns < 20) { ns++; fprintf(stderr, "[menubg] between scene and tonemap: small pass %ux%u\n", tl_mbg_area[2], tl_mbg_area[3]); fflush(stderr); } } return; }
-    MbgRp *r = NULL; pthread_mutex_lock(&mbg_mu); for (int j = 1; j <= 1024 && j <= mbg_ncand; j++) { int i = (mbg_ncand - j) % 1024; if (mbg_cand[i].rp == rp) { r = &mbg_rps[mbg_cand[i].sig]; break; } } pthread_mutex_unlock(&mbg_mu);
+    MbgRp *r = mbg_scene_for(rp);
     if (!r) { why[3]++;
         if (WZM_DEV && mbg_pend) { static int nl; if (nl < 40) { nl++; uint32_t na = 99, f0 = 0, f1 = 0, f2 = 0;
             pthread_mutex_lock(&mbg_mu); for (int i = 0; i < 4096 && i < mbg_nall; i++) if (mbg_allrp[i].rp == rp) { na = mbg_allrp[i].na; f0 = mbg_allrp[i].f[0]; f1 = mbg_allrp[i].f[1]; f2 = mbg_allrp[i].f[2]; } pthread_mutex_unlock(&mbg_mu);
             fprintf(stderr, "[menubg] between scene and tonemap: pass %llx %ux%u, %u attachments: %u %u %u\n", (unsigned long long)rp, tl_mbg_area[2], tl_mbg_area[3], na, f0, f1, f2); fflush(stderr); } }
-        if (mbg_init()) mbg_ldr_end(cmd, rp, fb, tl_mbg_area); return; }
+        if (mbg_pend == 2) mbg_ldr_end(cmd, rp, fb, tl_mbg_area); return; }
     if (!mbg_init() || !mbg_rp_ready(r)) { why[4]++; return; }
     if (mbg_mode == 1) { mbg_scene_end(cmd, r, fb); return; }
     { extern long long rt_vk_frames_total(void); static long long fr = -1; static int nth; static int logged;
@@ -3022,10 +3245,12 @@ static void trk_graphics_sets(uint64_t cmd, uint64_t layout, uint32_t first, uin
 static void trkg_clear(uint64_t cmd) { TrkG *t = trkg_get(cmd); if (t) memset(t, 0, sizeof *t); }
 static void h_set_viewport(Ctx *c) {   /* (cmd, first, count, pViewports) */
     ((void (*)(uint64_t, uint32_t, uint32_t, const void *))ENT()->host)(A(0), (uint32_t)A(1), (uint32_t)A(2), P(3));
+    if (__builtin_expect(!mbg_live_now() && !fx_on(), 1)) return;
     if ((uint32_t)A(1) == 0 && (uint32_t)A(2) >= 1) { TrkG *t = trkg_get(A(0)); if (t) { memcpy(t->vp, P(3), 24); t->has_vp = 1; } }
 }
 static void h_set_scissor(Ctx *c) {   /* (cmd, first, count, pScissors) */
     ((void (*)(uint64_t, uint32_t, uint32_t, const void *))ENT()->host)(A(0), (uint32_t)A(1), (uint32_t)A(2), P(3));
+    if (__builtin_expect(!mbg_live_now() && !fx_on(), 1)) return;
     if ((uint32_t)A(1) == 0 && (uint32_t)A(2) >= 1) { TrkG *t = trkg_get(A(0)); if (t) { memcpy(t->sc, P(3), 16); t->has_sc = 1; } }
 }
 static void trk_restore_gfx(uint64_t cmd) {
@@ -3251,6 +3476,10 @@ static int dbg_submit_wait(void) {   /* test switch, live: [debug] submit_wait=1
     return on;
 }
 static void h_queue_submit(Ctx *c) {   /* (queue, submitCount, pSubmits: VkSubmitInfo 72 bytes, cmd count 40, pCmds 48, fence) */
+#ifdef WZM_IOS
+    /* Pause before auxiliary submissions as well, outside driver locks. */
+    while (rt_ios_is_background()) usleep(20000);
+#endif
     if (m_img.used) {
         pthread_mutex_lock(&astc_mu);
         for (uint32_t i = 0; i < (uint32_t)A(1); i++) {
@@ -3267,7 +3496,7 @@ static void h_queue_submit(Ctx *c) {   /* (queue, submitCount, pSubmits: VkSubmi
        * finish before the submitting thread goes on. [graphics] queue_order=0 turns this off. */
       int side = 0;
       { static int qo = -1; static long long nmain, nside; if (qo < 0) qo = atoi(rt_setting("graphics", "queue_order", "1"));
-        pthread_mutex_lock(&astc_mu); uintptr_t fam = (uintptr_t)hm_get(&m_queue_family, q); pthread_mutex_unlock(&astc_mu);
+        uintptr_t fam = qfam_lookup_fast(q);
         if (fam > 1) { side = qo; long long n = __atomic_add_fetch(&nside, 1, __ATOMIC_RELAXED); if (n <= 5 || n % 500 == 0) { fprintf(stderr, "[vk] submit on queue family %u (#%lld; main-queue submits so far %lld)\n", (unsigned)(fam - 1), n, nmain); fflush(stderr); } }
         else __atomic_add_fetch(&nmain, 1, __ATOMIC_RELAXED); }
       __atomic_add_fetch(&rt_hc_submits, 1, __ATOMIC_RELAXED);
@@ -3275,6 +3504,10 @@ static void h_queue_submit(Ctx *c) {   /* (queue, submitCount, pSubmits: VkSubmi
       if (uc) for (uint32_t i = 0; i < ns; i++) { uint64_t si = subs + 72ull * i; uint32_t nc = ld32(si + 40); uint64_t pc = ld64(si + 48); for (uint32_t k = 0; k < nc; k++) upchk_submit(ld64(pc + 8ull * k), 1); } }
 }
 static void h_queue_submit2(Ctx *c) {   /* (queue, count, VkSubmitInfo2 (64 bytes): cmd info count 32, pCmdInfos 40 (32 bytes, cmd at 16), fence) */
+#ifdef WZM_IOS
+    /* Pause before auxiliary submissions as well, outside driver locks. */
+    while (rt_ios_is_background()) usleep(20000);
+#endif
     if (m_img.used) {
         pthread_mutex_lock(&astc_mu);
         for (uint32_t i = 0; i < (uint32_t)A(1); i++) {
@@ -3297,6 +3530,9 @@ void rt_astc_report(char *b, size_t n) {
 }
 static void h_get_swapchain_images(Ctx *c); static void h_destroy_swapchain(Ctx *c); static void h_get_device_queue(Ctx *c);
 static void h_get_device_queue2(Ctx *c); static void h_queue_present(Ctx *c);
+#ifdef WZM_IOS
+static void h_get_pipeline_cache_data(Ctx *c);
+#endif
 static void h_create_pipeline_cache(Ctx *c); static void h_destroy_pipeline_cache(Ctx *c); static void h_create_pipelines(Ctx *c); static void h_destroy_pipeline(Ctx *c);
 /* ======================= invariant vertex positions =======================
  * The game draws characters in passes that must land on exactly the same depth (a depth-only pass, then material and
@@ -4035,6 +4271,9 @@ static void (*astc_handler(const char *name))(Ctx *) {
         {"vkCmdSetViewport", h_set_viewport}, {"vkCmdSetScissor", h_set_scissor}, {"vkCreateFramebuffer", h_create_framebuffer},
         {"vkCmdPipelineBarrier2", h_pipeline_barrier2}, {"vkCmdPipelineBarrier2KHR", h_pipeline_barrier2},
         {"vkGetPhysicalDeviceProperties2", h_get_phys_props2}, {"vkGetPhysicalDeviceProperties2KHR", h_get_phys_props2},
+#ifdef WZM_IOS
+        {"vkGetPipelineCacheData", h_get_pipeline_cache_data},
+#endif
         {"vkCreatePipelineCache", h_create_pipeline_cache}, {"vkDestroyPipelineCache", h_destroy_pipeline_cache},
         {"vkCreateGraphicsPipelines", h_create_pipelines}, {"vkCreateComputePipelines", h_create_pipelines}, {"vkDestroyPipeline", h_destroy_pipeline},
         {"vkCmdDispatch", h_fx_dispatch},   /* [fsr4] */
@@ -4056,12 +4295,38 @@ typedef struct {
     uint64_t sc; void *dev; uint32_t gw, gh, ww, wh, fmt, real_fmt, n;
     uint64_t real[SC_MAX], virt[SC_MAX], vmem[SC_MAX];
     uint64_t pool; void *cmd[SC_MAX]; uint64_t sem[SC_MAX], fence[SC_MAX]; uint32_t family; int ready;
+    uint8_t recorded[SC_MAX];                   /* 1 = reusable 1:1 / linear blit already recorded into cmd[i] */
     /* FSR 1 upscaling (EASU + RCAS compute passes) instead of the linear blit */
     int fsr; uint64_t sampler, vview[SC_MAX], mid[2], midmem[2], midview[2], dsl, playout, pipe_easu, pipe_rcas, dpool, ds_easu[SC_MAX], ds_rcas;
     uint32_t easu_c[16], rcas_c[4];
     int gen;                                    /* settings generation last applied (gfx_live) */
 } VSwap;
 static VSwap *vswaps[8]; static int nvswaps;
+static pthread_mutex_t vswap_mu = PTHREAD_MUTEX_INITIALIZER;
+/* Cached Vulkan function pointers for h_queue_present (avoids 11 dlsym lookups per frame). */
+static struct {
+    int init;
+    VkResult (*wait_fences)(void *, uint32_t, uint64_t *, uint32_t, uint64_t);
+    VkResult (*reset_fences)(void *, uint32_t, uint64_t *);
+    VkResult (*reset_cmd)(void *, uint32_t);
+    VkResult (*begin_cmd)(void *, void *);
+    VkResult (*end_cmd)(void *);
+    void (*cmd_barrier)(void *, uint32_t, uint32_t, uint32_t, uint32_t, void *, uint32_t, void *, uint32_t, void *);
+    void (*cmd_blit)(void *, uint64_t, uint32_t, uint64_t, uint32_t, uint32_t, void *, uint32_t);
+    VkResult (*queue_submit)(uint64_t, uint32_t, void *, uint64_t);
+} vswap_fn;
+static void vswap_init_fns(void) {
+    if (__builtin_expect(vswap_fn.init, 1)) return;
+    vswap_fn.wait_fences  = (VkResult (*)(void *, uint32_t, uint64_t *, uint32_t, uint64_t))get_export("vkWaitForFences");
+    vswap_fn.reset_fences = (VkResult (*)(void *, uint32_t, uint64_t *))get_export("vkResetFences");
+    vswap_fn.reset_cmd    = (VkResult (*)(void *, uint32_t))get_export("vkResetCommandBuffer");
+    vswap_fn.begin_cmd    = (VkResult (*)(void *, void *))get_export("vkBeginCommandBuffer");
+    vswap_fn.end_cmd      = (VkResult (*)(void *))get_export("vkEndCommandBuffer");
+    vswap_fn.cmd_barrier  = (void (*)(void *, uint32_t, uint32_t, uint32_t, uint32_t, void *, uint32_t, void *, uint32_t, void *))get_export("vkCmdPipelineBarrier");
+    vswap_fn.cmd_blit     = (void (*)(void *, uint64_t, uint32_t, uint64_t, uint32_t, uint32_t, void *, uint32_t))get_export("vkCmdBlitImage");
+    vswap_fn.queue_submit = (VkResult (*)(uint64_t, uint32_t, void *, uint64_t))get_export("vkQueueSubmit");
+    __atomic_store_n(&vswap_fn.init, 1, __ATOMIC_RELEASE);
+}
 static volatile float touch_sx = 1.0f, touch_sy = 1.0f;
 /* Touch pixel space. The game sizes its first swapchain from the window with its own pixel cap (1920x1080 window ->
  * 1664x928; 1600x900 -> 1376x768): that is its UI/display size, and touches are read in it. After loading the graphics
@@ -4265,11 +4530,13 @@ static void sc_setup(void *dev, uint64_t sc, uint32_t gw, uint32_t gh, uint32_t 
         if (fsr_setup(v)) fprintf(stderr, "[vk] upscaler: FSR 1 (EASU + RCAS, sharpness %.2f) %ux%u -> %ux%u\n", fsr_sharpness(), gw, gh, ww, wh);
         else { fprintf(stderr, "[vk] upscaler: FSR 1 setup failed, using the linear blit\n"); ((VkResult (*)(void *))VKF("vkDeviceWaitIdle"))(dev); fsr_destroy(v); }
     }
+    pthread_mutex_lock(&vswap_mu);
     pthread_mutex_lock(&vk_mu);
     int slot = -1; for (int i = 0; i < nvswaps; i++) if (!vswaps[i]) slot = i;
     if (slot < 0 && nvswaps < 8) slot = nvswaps++;
     if (slot >= 0) vswaps[slot] = v;
     pthread_mutex_unlock(&vk_mu);
+    pthread_mutex_unlock(&vswap_mu);
     touch_sx = (float)gw / (float)ww; touch_sy = (float)gh / (float)wh;
     if (fmt != real_fmt)
         fprintf(stderr, "[vk] scaled present: the game renders %ux%u RGBA(%u), blitted %s%ux%u BGRA(%u) (%u images)\n",
@@ -4300,10 +4567,12 @@ static void h_get_swapchain_images(Ctx *c) {   /* (device, swapchain, pCount, pI
     st32(A(2), k); RET(k < v->n ? 5 /* VK_INCOMPLETE */ : 0);
 }
 static void h_destroy_swapchain(Ctx *c) {   /* (device, swapchain, pAllocator) */
+    pthread_mutex_lock(&vswap_mu);
     pthread_mutex_lock(&vk_mu); VSwap *v = NULL;
     for (int i = 0; i < nvswaps; i++) if (vswaps[i] && vswaps[i]->sc == A(1)) { v = vswaps[i]; vswaps[i] = NULL; }
     pthread_mutex_unlock(&vk_mu);
     if (v) sc_destroy(v);
+    pthread_mutex_unlock(&vswap_mu);
     ((void (*)(void *, uint64_t, void *))ENT()->host)(P(0), A(1), NULL);
 }
 static void h_get_device_queue(Ctx *c) {   /* (device, family, index, pQueue) */
@@ -4315,19 +4584,19 @@ static void h_get_device_queue(Ctx *c) {   /* (device, family, index, pQueue) */
     uint32_t qi = one ? 0 : (uint32_t)A(2);
     ((void (*)(void *, uint32_t, uint32_t, void *))ENT()->host)(P(0), (uint32_t)A(1), qi, P(3));
     { static int shown; if (shown < 40) { shown++; fprintf(stderr, "[vk] vkGetDeviceQueue family %u index %u -> index %u, queue %llx\n", (uint32_t)A(1), (uint32_t)A(2), qi, (unsigned long long)ld64(A(3))); fflush(stderr); } }
-    pthread_mutex_lock(&astc_mu); hm_put(&m_queue_family, ld64(A(3)), (void *)(uintptr_t)(A(1) + 1)); pthread_mutex_unlock(&astc_mu);
+    qfam_record(ld64(A(3)), (uintptr_t)(A(1) + 1));
 }
 static void h_get_device_queue2(Ctx *c) {   /* (device, VkDeviceQueueInfo2*: family 20, pQueue) */
     ((void (*)(void *, void *, void *))ENT()->host)(P(0), P(1), P(2));
-    pthread_mutex_lock(&astc_mu); hm_put(&m_queue_family, ld64(A(2)), (void *)(uintptr_t)(ld32(A(1) + 20) + 1ull)); pthread_mutex_unlock(&astc_mu);
+    qfam_record(ld64(A(2)), (uintptr_t)(ld32(A(1) + 20) + 1ull));
 }
 static void barrier(void *cmd, uint64_t img, uint32_t src_acc, uint32_t dst_acc, uint32_t oldl, uint32_t newl, uint32_t src_stage, uint32_t dst_stage) {
+    vswap_init_fns();
     uint8_t b[72]; memset(b, 0, sizeof b);
     *(int32_t *)b = 45; *(uint32_t *)(b + 16) = src_acc; *(uint32_t *)(b + 20) = dst_acc; *(uint32_t *)(b + 24) = oldl; *(uint32_t *)(b + 28) = newl;
     *(uint32_t *)(b + 32) = ~0u; *(uint32_t *)(b + 36) = ~0u; *(uint64_t *)(b + 40) = img;
     *(uint32_t *)(b + 48) = 1; *(uint32_t *)(b + 56) = 1; *(uint32_t *)(b + 64) = 1;   /* color aspect, 1 mip, 1 layer */
-    ((void (*)(void *, uint32_t, uint32_t, uint32_t, uint32_t, void *, uint32_t, void *, uint32_t, void *))VKF("vkCmdPipelineBarrier"))
-        (cmd, src_stage, dst_stage, 0, 0, NULL, 0, NULL, 1, b);
+    vswap_fn.cmd_barrier(cmd, src_stage, dst_stage, 0, 0, NULL, 0, NULL, 1, b);
 }
 static int vswap_prepare(VSwap *v, uint32_t family) {   /* per-image command buffers, semaphores and fences */
     if (v->ready) return v->ready > 0;
@@ -4373,6 +4642,7 @@ static void gfx_live(VSwap *v) {
     int g = rt_settings_gen(); if (v->gen == g) return; v->gen = g;
     int want = fsr_wanted() && (v->ww > v->gw || v->wh > v->gh);
     if (want != v->fsr) {
+        memset(v->recorded, 0, sizeof v->recorded);
         for (uint32_t i = 0; i < v->n; i++) if (v->fence[i]) ((VkResult (*)(void *, uint32_t, uint64_t *, uint32_t, uint64_t))VKF("vkWaitForFences"))(v->dev, 1, &v->fence[i], 1, 2000000000ull);
         if (want) {
             if (fsr_setup(v)) fprintf(stderr, "[vk] upscaler: FSR 1 on (sharpness %.2f) %ux%u -> %ux%u\n", fsr_sharpness(), v->gw, v->gh, v->ww, v->wh);
@@ -4479,6 +4749,10 @@ static void lb_clear(void *cmd, uint64_t img) {   /* img in TRANSFER_DST layout:
     barrier(cmd, img, 0x1000, 0x1000, 7, 7, 0x1000, 0x1000);
 }
 static void h_queue_present(Ctx *c) {   /* (queue, pPresentInfo) */
+#ifdef WZM_IOS
+    /* Pause before auxiliary submissions as well, outside driver locks. */
+    while (rt_ios_is_background()) usleep(20000);
+#endif
     tr_frame();
     rt_hitch_frame();
     { pthread_mutex_lock(&fr_mu); double now = mono();
@@ -4491,24 +4765,34 @@ static void h_queue_present(Ctx *c) {   /* (queue, pPresentInfo) */
     uint32_t nsc = *(uint32_t *)(pi + 32);
     const uint64_t *scs = (const uint64_t *)(uintptr_t)*(uint64_t *)(pi + 40); const uint32_t *idx = (const uint32_t *)(uintptr_t)*(uint64_t *)(pi + 48);
     void *cmds[8]; int ncmd = 0; uint64_t signal = 0, fence = 0; uint32_t rw0 = 0, rh0 = 0;
-    pthread_mutex_lock(&vk_mu);
+    vswap_init_fns();
+    pthread_mutex_lock(&vswap_mu);
     if (nsc && scs[0] == plain_sc) { rw0 = plain_w; rh0 = plain_h; }
     for (uint32_t s = 0; s < nsc && ncmd < 8; s++) {
         VSwap *v = vswap_find(scs[s]); if (!v) continue;
-        pthread_mutex_lock(&astc_mu); uintptr_t fam = (uintptr_t)hm_get(&m_queue_family, A(0)); pthread_mutex_unlock(&astc_mu);
-        if (!vswap_prepare(v, fam ? (uint32_t)(fam - 1) : 0)) continue;
+        if (!v->ready) {
+            uintptr_t fam = qfam_lookup_fast(A(0));
+            if (!vswap_prepare(v, fam ? (uint32_t)(fam - 1) : 0)) continue;
+        } else if (v->ready < 0) continue;
         uint32_t i = idx[s]; if (i >= v->n) continue;
         gfx_live(v);
         void *dev = v->dev;
-        ((VkResult (*)(void *, uint32_t, uint64_t *, uint32_t, uint64_t))VKF("vkWaitForFences"))(dev, 1, &v->fence[i], 1, ~0ull);
-        ((VkResult (*)(void *, uint32_t, uint64_t *))VKF("vkResetFences"))(dev, 1, &v->fence[i]);
+        vswap_fn.wait_fences(dev, 1, &v->fence[i], 1, ~0ull);
+        vswap_fn.reset_fences(dev, 1, &v->fence[i]);
         void *cmd = v->cmd[i];
-        ((VkResult (*)(void *, uint32_t))VKF("vkResetCommandBuffer"))(cmd, 0);
-        uint8_t bi[32]; memset(bi, 0, sizeof bi); *(int32_t *)bi = 42; *(uint32_t *)(bi + 16) = 1;   /* ONE_TIME_SUBMIT */
-        ((VkResult (*)(void *, void *))VKF("vkBeginCommandBuffer"))(cmd, bi);
-        if (rt_shot_request && !shot_pending && shot_record(v, cmd, i)) { shot_pending = 1; rt_shot_request = 0; shot_dev = dev; shot_fence = v->fence[i]; }
         int32_t lb[4]; int bars = lb_rect(v->ww, v->wh, lb);                         /* F11: the game's shape in the real window */
         if (s == 0) { rw0 = v->ww; rh0 = v->wh; }
+        int want_shot = rt_shot_request && !shot_pending;
+        /* Fast steady-state path: reuse pre-recorded 1:1 / linear blit command buffer for swapchain image i. */
+        if (__builtin_expect(!v->fsr && !bars && !want_shot && v->recorded[i], 1)) {
+            cmds[ncmd++] = cmd; if (!signal) { signal = v->sem[i]; fence = v->fence[i]; }
+            continue;
+        }
+        vswap_fn.reset_cmd(cmd, 0);
+        int reusable = !v->fsr && !bars && !want_shot;
+        uint8_t bi[32]; memset(bi, 0, sizeof bi); *(int32_t *)bi = 42; *(uint32_t *)(bi + 16) = reusable ? 0u : 1u;   /* 0 = reusable, 1 = ONE_TIME_SUBMIT */
+        vswap_fn.begin_cmd(cmd, bi);
+        if (want_shot && shot_record(v, cmd, i)) { shot_pending = 1; rt_shot_request = 0; shot_dev = dev; shot_fence = v->fence[i]; reusable = 0; }
         if (v->fsr && !bars) { fsr_record(v, cmd, i); goto recorded; }
         barrier(cmd, v->virt[i], 0x100, 0x800, 1000001002, 6, 0x10000, 0x1000);    /* PRESENT_SRC -> TRANSFER_SRC */
         barrier(cmd, v->real[i], 0, 0x1000, 0, 7, 0x1000, 0x1000);                 /* UNDEFINED -> TRANSFER_DST */
@@ -4519,25 +4803,28 @@ static void h_queue_present(Ctx *c) {   /* (queue, pPresentInfo) */
         *(uint32_t *)(r + 40) = 1; *(uint32_t *)(r + 52) = 1; *(int32_t *)(r + 56) = lb[0]; *(int32_t *)(r + 60) = lb[1];
         *(int32_t *)(r + 68) = lb[2]; *(int32_t *)(r + 72) = lb[3]; *(int32_t *)(r + 76) = 1;
         uint32_t blit_filt = (v->gw == v->ww && v->gh == v->wh && !bars) ? 0u /* NEAREST: 1:1 */ : 1u /* LINEAR */;
-        ((void (*)(void *, uint64_t, uint32_t, uint64_t, uint32_t, uint32_t, void *, uint32_t))VKF("vkCmdBlitImage"))(cmd, v->virt[i], 6, v->real[i], 7, 1, r, blit_filt);
+        vswap_fn.cmd_blit(cmd, v->virt[i], 6, v->real[i], 7, 1, r, blit_filt);
         barrier(cmd, v->virt[i], 0x800, 0, 6, 1000001002, 0x1000, 0x2000);         /* back to PRESENT_SRC for the game */
         barrier(cmd, v->real[i], 0x1000, 0, 7, 1000001002, 0x1000, 0x2000);        /* TRANSFER_DST -> PRESENT_SRC */
     recorded:
-        ((VkResult (*)(void *))VKF("vkEndCommandBuffer"))(cmd);
+        vswap_fn.end_cmd(cmd);
+        v->recorded[i] = reusable ? 1 : 0;
         cmds[ncmd++] = cmd; if (!signal) { signal = v->sem[i]; fence = v->fence[i]; }
     }
-    pthread_mutex_unlock(&vk_mu);
+    pthread_mutex_unlock(&vswap_mu);
     void *shot_dev_now = NULL; uint64_t shot_fence_now = 0;
     if (shot_pending == 1) { shot_pending = 2; shot_dev_now = shot_dev; shot_fence_now = shot_fence; }
     if (ncmd) {
         /* our blits wait for the game's rendering (its present semaphores); the present waits for our blits */
-        uint32_t nw = *(uint32_t *)(pi + 16); uint32_t *stages = calloc(nw ? nw : 1, 4);
+        uint32_t nw = *(uint32_t *)(pi + 16);
+        uint32_t stages_stk[16];
+        uint32_t *stages = nw <= 16 ? stages_stk : calloc(nw, 4);
         for (uint32_t k = 0; k < nw; k++) stages[k] = 0x1000 | 0x800;              /* TRANSFER + COMPUTE (FSR) */
         uint8_t si[72]; memset(si, 0, sizeof si);
         *(int32_t *)si = 4; *(uint32_t *)(si + 16) = nw; *(uint64_t *)(si + 24) = *(uint64_t *)(pi + 24); *(uint64_t *)(si + 32) = (uint64_t)(uintptr_t)stages;
         *(uint32_t *)(si + 40) = (uint32_t)ncmd; *(uint64_t *)(si + 48) = (uint64_t)(uintptr_t)cmds; *(uint32_t *)(si + 56) = 1; *(uint64_t *)(si + 64) = (uint64_t)(uintptr_t)&signal;
-        VkResult sr = ((VkResult (*)(uint64_t, uint32_t, void *, uint64_t))VKF("vkQueueSubmit"))(A(0), 1, si, fence);
-        free(stages);
+        VkResult sr = vswap_fn.queue_submit(A(0), 1, si, fence);
+        if (stages != stages_stk) free(stages);
         if (sr != 0) { static int nw2 = 0; if (nw2++ < 5) fprintf(stderr, "[vk] scaled present: submit failed (%d)\n", sr); }
         else { *(uint32_t *)(pi + 16) = 1; *(uint64_t *)(pi + 24) = (uint64_t)(uintptr_t)&signal; }
     }
@@ -4613,6 +4900,107 @@ void rt_pcache_save(void) {
     }
     free(data);
 }
+#ifdef WZM_IOS
+/* Monitor the game's own shadercache/pipeline_cache.psob independently
+ * of the optional fallback cache (pipeline_cache.bin). */
+#include "ios_loading.h"
+#include "ios_cache_policy.h"
+static size_t ios_game_cache_bytes;
+static uint64_t ios_cache_export_ms, ios_cache_export_bytes;
+static long long ios_cache_export_pipelines;
+static int ios_shader_phase;
+/* Bound simultaneous allocations in Metal's code heap, including a
+ * cache-bypass retry. Serialize cache dumps against worker compiles. */
+static pthread_mutex_t ios_compile_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t ios_compile_cv = PTHREAD_COND_INITIALIZER;
+static int ios_compilers, ios_cache_waiters;
+static void ios_compile_enter(int dump) {
+    pthread_mutex_lock(&ios_compile_mu);
+    ios_cache_waiters += dump;
+    int limit = rt_ios_low_memory() ? 1 : 2;
+    while (dump ? ios_compilers != 0 : (ios_cache_waiters || ios_compilers >= limit))
+        pthread_cond_wait(&ios_compile_cv, &ios_compile_mu);
+    ios_cache_waiters -= dump;
+    ios_compilers += dump ? 2 : 1;
+    pthread_mutex_unlock(&ios_compile_mu);
+}
+static void ios_compile_leave(int dump) {
+    pthread_mutex_lock(&ios_compile_mu);
+    ios_compilers -= dump ? 2 : 1;
+    pthread_cond_broadcast(&ios_compile_cv);
+    pthread_mutex_unlock(&ios_compile_mu);
+}
+int rt_ios_shader_progress(long long *count) {
+    *count = __atomic_load_n(&pl_count, __ATOMIC_RELAXED);
+    return __atomic_load_n(&ios_shader_phase, __ATOMIC_ACQUIRE);
+}
+/* The guest reads the previous launch's pipeline cache before the first
+ * frame. If a launch dies inside MoltenVK, rebuild only that same blob on
+ * the next attempt. Never delete a user's shadercache or saved settings. */
+#define IOS_CACHE_PENDING ".wzm-pipeline-loading"
+static int ios_cache_interrupted(uint64_t addr, size_t n) {
+    if (!addr || n < 64) return 0;
+    uint64_t tag[] = { n, ld64(addr + 16), ld64(addr + 24),
+                       ld64(addr + n / 2), ld64(addr + n - 40) };
+    uint64_t old[5];
+    FILE *f = fopen(IOS_CACHE_PENDING, "rb");
+    if (f) {
+        int match = fread(old, 1, sizeof old, f) == sizeof old && !memcmp(old, tag, sizeof tag);
+        fclose(f);
+        if (match) return 1;
+    }
+    f = fopen(IOS_CACHE_PENDING, "wb");
+    if (f) { fwrite(tag, 1, sizeof tag, f); fclose(f); }
+    return 0;
+}
+static void h_get_pipeline_cache_data(Ctx *c) {
+    double t0 = mono();
+    size_t *bytes = P(2);
+    /* The guest requests a complete temporary MSL dump (~150 MiB) right
+     * when the map's GPU buffers are being created. For a warm cache use
+     * the writer's unchanged-size path during this short overlap. The next
+     * save after loading can include any new shaders. */
+    if (bytes && !P(3) && A(30) == IMG(0x18717d8)) {
+        uint64_t previous = ld64(IMG(0x7b57060));
+        uint64_t last = __atomic_load_n(&ios_cache_export_ms,__ATOMIC_ACQUIRE);
+        if (ios_cache_defer(rt_ios_scene(),__atomic_load_n(&ios_shader_phase,__ATOMIC_ACQUIRE),
+                previous,__atomic_load_n(&ios_cache_export_bytes,__ATOMIC_RELAXED),
+                (uint64_t)(t0*1000)-last,__atomic_load_n(&pl_count,__ATOMIC_RELAXED)-
+                __atomic_load_n(&ios_cache_export_pipelines,__ATOMIC_RELAXED))) {
+            *bytes = previous;
+            RET(0); return;
+        }
+    }
+    ios_compile_enter(1);
+    VkResult r = ((VkResult (*)(void *, uint64_t, size_t *, void *))ENT()->host)(P(0), A(1), bytes, P(3));
+    ios_compile_leave(1);
+    double elapsed = mono() - t0;
+    /* Other pipeline workers can add MSL between the size query and the
+     * copy. Give the guest allocator a bounded margin. The copy still
+     * returns the exact serialized length, including on VK_INCOMPLETE. */
+    /* Only the 3.10 cache writer needs headroom. It compares the query
+     * against the last successful length to avoid an unchanged 140 MiB
+     * allocation, and otherwise treats even a partial dump as a good save. */
+    if (!r && bytes && !P(3) && A(30) == IMG(0x18717d8) && *bytes &&
+        *bytes != ld64(IMG(0x7b57060)) && *bytes < (512ull << 20))
+        *bytes += 2u << 20;
+    if (P(3) && A(30) == IMG(0x1871854) && (r == 5 || (!r && bytes && !*bytes)))
+        r = -13; /* writer's cleanup path, preserve the last good file */
+    if (!r && P(3) && bytes) __atomic_store_n(&ios_game_cache_bytes, *bytes, __ATOMIC_RELAXED);
+    if (!r && P(3) && bytes && *bytes && A(30) == IMG(0x1871854)) {
+        __atomic_store_n(&ios_cache_export_bytes,*bytes,__ATOMIC_RELAXED);
+        __atomic_store_n(&ios_cache_export_pipelines,__atomic_load_n(&pl_count,__ATOMIC_RELAXED),__ATOMIC_RELAXED);
+        __atomic_store_n(&ios_cache_export_ms,(uint64_t)(mono()*1000),__ATOMIC_RELEASE);
+    }
+    if (elapsed > 0.05 || r != 0) {
+        static int reports;
+        if (__atomic_add_fetch(&reports, 1, __ATOMIC_RELAXED) <= 32)
+            fprintf(stderr, "[pcache] game cache %s: %zu KB, %.0f ms, result %d\n",
+                    P(3) ? "write" : "size", bytes ? *bytes >> 10 : 0, elapsed * 1000, r);
+    }
+    RET(r);
+}
+#endif
 static void h_create_pipeline_cache(Ctx *c) {   /* (device, pCreateInfo, pAllocator, pCache) */
     uint8_t ci[40];
     void *pci = P(1);
@@ -4623,7 +5011,14 @@ static void h_create_pipeline_cache(Ctx *c) {   /* (device, pCreateInfo, pAlloca
         skip_game = (e && *e && strcmp(e, "0") != 0);
     }
     int skipped = 0;
-    if (pci && skip_game && orig_sz > 0) {
+    int rebuild = skip_game;
+#ifdef WZM_IOS
+    if (orig_sz && !rebuild && ios_cache_interrupted(ld64(A(1) + 32), orig_sz)) {
+        fprintf(stderr, "[pcache] previous cache load interrupted, rebuilding this cache\n");
+        rebuild = 1;
+    }
+#endif
+    if (pci && rebuild && orig_sz > 0) {
         memcpy(ci, pci, sizeof ci);
         *(uint64_t *)(ci + 24) = 0;
         *(uint64_t *)(ci + 32) = 0;
@@ -4633,15 +5028,31 @@ static void h_create_pipeline_cache(Ctx *c) {   /* (device, pCreateInfo, pAlloca
         fprintf(stderr, "[pcache] loading game pipeline cache (%llu MB)...\n", (unsigned long long)(orig_sz >> 20));
         fflush(stderr);
     }
+#ifdef WZM_IOS
+    __atomic_store_n(&ios_shader_phase, orig_sz && !skipped ? IOS_SHADER_READING : IOS_SHADER_REBUILD, __ATOMIC_RELEASE);
+#endif
     double t0 = mono();
     VkResult r = ((VkResult (*)(void *, void *, void *, void *))ENT()->host)(P(0), pci, NULL, P(3));
     double dt = mono() - t0;
+#ifdef WZM_IOS
+    if (orig_sz && !skipped && !r) remove(IOS_CACHE_PENDING);
+    if (r && orig_sz && !skipped) {
+        memcpy(ci, pci, sizeof ci);
+        memset(ci + 24, 0, 16);
+        r = ((VkResult (*)(void *, void *, void *, void *))ENT()->host)(P(0), ci, NULL, P(3));
+        skipped = 1;
+    }
+    __atomic_store_n(&ios_shader_phase, orig_sz >= (64ull << 20) && !skipped && !r ? IOS_SHADER_WARM : IOS_SHADER_REBUILD, __ATOMIC_RELEASE);
+#endif
     if (r == 0) {
         pthread_mutex_lock(&vk_mu);
+#ifdef WZM_IOS
+        if (orig_sz && !skipped) __atomic_store_n(&ios_game_cache_bytes, orig_sz, __ATOMIC_RELAXED);
+#endif
         if (ngame_caches < 16) game_caches[ngame_caches++] = ld64(A(3));
         pthread_mutex_unlock(&vk_mu);
         if (skipped) {
-            fprintf(stderr, "[pcache] the game created a pipeline cache (skipped %llu bytes of its own data via WZM_SKIP_GAME_PCACHE=1; %.3f s)\n",
+            fprintf(stderr, "[pcache] the game created a pipeline cache (skipped %llu bytes of previous data; %.3f s)\n",
                     (unsigned long long)orig_sz, dt);
         } else {
             fprintf(stderr, "[pcache] the game created a pipeline cache (%llu bytes of its own data; %.3f s)\n",
@@ -4921,6 +5332,9 @@ static void h_create_pipelines(Ctx *c) {   /* (device, cache, count, pCreateInfo
     uint64_t use_cache = (gfx && vfix_on && force_no_cache) ? 0 : cache;
     if (gfx && vfix_on && force_no_cache && cache) __atomic_add_fetch(&pl_cache_bypassed, npl, __ATOMIC_RELAXED);
     if (gfx && vfix_on && use_cache && npl > 0) memset(P(5), 0, 8ull * npl);
+#ifdef WZM_IOS
+    ios_compile_enter(0);
+#endif
     double t0 = mono();
     VkResult r = ((VkResult (*)(void *, uint64_t, uint32_t, void *, void *, void *))ENT()->host)(P(0), use_cache, npl, cis ? (void *)cis : P(3), NULL, P(5));
     double dt = mono() - t0;
@@ -4947,6 +5361,9 @@ static void h_create_pipelines(Ctx *c) {   /* (device, cache, count, pCreateInfo
             r = r2;
         }
     }
+#ifdef WZM_IOS
+    ios_compile_leave(0);
+#endif
     if (tmp_mods) {
         void (*dsm)(void *, uint64_t, void *) = (void (*)(void *, uint64_t, void *))VKF("vkDestroyShaderModule");
         for (uint32_t k = 0; k < npl; k++) if (tmp_mods[k] && dsm) dsm(P(0), tmp_mods[k], NULL);
@@ -5034,8 +5451,14 @@ void rt_pcache_report(char *b, size_t n) {
     long long cr = __atomic_load_n(&pl_cache_recovered, __ATOMIC_RELAXED);
     long long cb = __atomic_load_n(&pl_cache_bypassed, __ATOMIC_RELAXED);
     pthread_mutex_lock(&pl_stat_mu);
+    size_t cache_size = pc_loaded;
+    const char *cache_source = cache_size ? "loaded" : "new";
+#ifdef WZM_IOS
+    size_t game_size = __atomic_load_n(&ios_game_cache_bytes, __ATOMIC_RELAXED);
+    if (game_size) { cache_size = game_size; cache_source = "game"; }
+#endif
     int off = snprintf(b, n, "%lld pipelines built (%lld failed, %.1f s), cache %s %zu KB; %lld of %lld shader modules with invariant position; depth bias: %lld static / %lld dynamic pipelines, %lld vkCmdSetDepthBias (constant %g..%g, slope %g..%g), scale %g",
-        pl_count, pl_failed, pl_secs, pc_loaded ? "loaded" : "new", pc_loaded >> 10, spv_patched, spv_modules, pl_bias_static, pl_bias_dynamic, bias_calls, bias_calls ? bias_min : 0, bias_calls ? bias_max : 0, bias_calls ? slope_min : 0, bias_calls ? slope_max : 0, bias_scale());
+        pl_count, pl_failed, pl_secs, cache_source, cache_size >> 10, spv_patched, spv_modules, pl_bias_static, pl_bias_dynamic, bias_calls, bias_calls ? bias_min : 0, bias_calls ? bias_max : 0, bias_calls ? slope_min : 0, bias_calls ? slope_max : 0, bias_scale());
     if ((vr || v58 || cr || cb) && off > 0 && (size_t)off < n) {
         snprintf(b + off, n - (size_t)off, "; vtxfix %lld+%lld, cache-heal %lld+%lld", vr, v58, cr, cb);
     }
@@ -5174,6 +5597,11 @@ static void fx_img_note(uint64_t img, uint32_t fmt, uint32_t usage, uint32_t w, 
 static __thread uint64_t tl_fx_bcmd, tl_fx_bpipe; static volatile long fx_d_cbind;
 static void fx_bind_note(uint64_t cmd, uint64_t pipe) { tl_fx_bcmd = cmd; tl_fx_bpipe = pipe; fx_d_cbind++; }
 static void h_fx_dispatch(Ctx *c) {   /* vkCmdDispatch (cmd, x, y, z) */
+    if (__builtin_expect(!fx_on() && !dt_np && !vk_log_calls, 1)) {
+        VkEnt *e = ENT(); e->calls++;
+        ((void (*)(uint64_t, uint32_t, uint32_t, uint32_t))e->host)(c->x[0], (uint32_t)c->x[1], (uint32_t)c->x[2], (uint32_t)c->x[3]);
+        return;
+    }
     uint64_t cmd = c->x[0], gx = c->x[1], gy = c->x[2];   /* (h_generic puts the return value into x0) */
     h_generic(c); fx_d_disp++;
     if (!fx_nmvpipe) return;

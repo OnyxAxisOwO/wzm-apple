@@ -1,0 +1,278 @@
+<!doctype html>
+<html lang="zh-Hans">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'self' file:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'none'; media-src 'self' file:; base-uri 'none'; form-action 'none'">
+<title>WZM · 本地启动</title>
+<style>
+*{box-sizing:border-box} body{margin:0;overflow:hidden;color:#f7f9f9;background:#0c1013 url('media/img/bg_cdni.jpg') center/cover; font:500 clamp(14px,1.75vw,19px) -apple-system,sans-serif}
+main{height:100vh;display:flex;flex-direction:column;justify-content:space-between;padding:6vh max(6vw,env(safe-area-inset-left)) max(7vh,env(safe-area-inset-bottom));background:linear-gradient(90deg,rgba(4,9,12,.94),rgba(4,9,12,.64) 33%,transparent 77%),linear-gradient(transparent 64%,rgba(3,7,10,.8))}
+header,footer{display:flex;justify-content:space-between;align-items:center;gap:1.4em}
+header img{width:min(19vw,34vh);object-fit:contain}
+header span{align-self:flex-start;background:#10191deb;padding:.5em .9em;border-left:3px solid #c7ef56;letter-spacing:.1em}
+header strong{display:block;color:#c7ef56;font-size:.92em;letter-spacing:.04em;margin-top:.25em;font-variant-numeric:tabular-nums}
+section{max-width:42vw} small{color:#c7ef56;letter-spacing:.14em;font-weight:700}
+h1{font-weight:800;font-size:clamp(24px,4vw,52px);line-height:1.13;margin:.3em 0}
+p{font-size:.95em;line-height:1.55;margin:.55em 0;color:#e0e5e8}
+progress{display:block;width:100%;height:.45em;accent-color:#c7ef56;margin:.8em 0} [hidden]{display:none!important}
+button{font:inherit;min-height:44px;padding:.65em 1.6em;background:#c7ef56;color:#0d1413;border:none;border-radius:2px;font-weight:750;-webkit-user-select:none;user-select:none;-webkit-touch-callout:none;touch-action:manipulation}
+button:disabled{opacity:.65}button:active{background:#e7ff94}
+footer{gap:10px}footer button{white-space:nowrap;padding-inline:1em}#share{background:#243035;color:#fff}footer span{margin-left:auto;text-align:right;font-size:.82em;font-variant-numeric:tabular-nums;color:#d7dee0}
+@media(max-height:380px){main{padding-top:max(4vh,20px);padding-bottom:5vh}header img{width:23vh}h1{font-size:6.6vh}}
+</style>
+</head>
+<body>
+<main>
+<header><img src="media/img/wzm-logo_v2.webp" alt="Warzone Mobile"><span>本地对局 · 中文版<strong>QQ群 1138450665</strong></span></header>
+<section aria-live="polite">
+<small>iOS 3.10.0 &nbsp; / &nbsp; 202409120</small>
+<h1 id="title">正在检查资源</h1>
+<progress hidden id="bar" max="1"></progress>
+<p id="detail">正在向游戏查询安装状态。</p>
+</section>
+<footer><button id="check" type="button">重新检查</button><button id="cellular" type="button" hidden>使用移动数据</button><button id="share" type="button" hidden>分享日志</button><span id="status">等待引擎响应</span></footer>
+</main>
+<script>
+(() => {
+  'use strict';
+  const $ = id => document.getElementById(id);
+  // Keep the local WebView lifecycle separate from any online account state.
+  const fields = ['CDNIStateEnum', 'isCDNIFinished', 'isPreloginFencePassed',
+                  'CDNIStateString', 'CDNIPromptUseDevServer', 'GetDownloadedSizeInBytes', 'GetTotalSizeToDownload'];
+  const timers = new Set();
+  let generation = 0;
+  let ready = false;
+  const postInstall = s => s === 24 || s === 25 || s === 26 || s === 27 || s === 32;
+  const failed = s => s === 29 || s === 30;
+  function cancel() {
+    for (const t of timers) clearTimeout(t);
+    timers.clear();
+  }
+  function later(fn, delay) {
+    const t = setTimeout(() => { timers.delete(t); fn(); }, delay);
+    timers.add(t);
+  }
+  function valueOf(key, input) {
+    let val = input;
+    for (let layer = 0; layer < 3; ++layer) {
+      if (typeof val === 'string') {
+        val = val.trim();
+        if (!val) return;
+        try { val = JSON.parse(val); } catch (_) { break; }
+        if (typeof val === 'string') continue;
+      }
+      if (val && typeof val === 'object') val = val[key] ?? val.value ?? val.data ?? val.result;
+      else break;
+    }
+    if (key === 'CDNIStateString') {
+      if (typeof val === 'string' && /^[a-zA-Z0-9_ .-]{1,60}$/.test(val)) return val;
+      return;
+    }
+    const flag = key === 'isCDNIFinished' || key === 'isPreloginFencePassed' || key === 'CDNIPromptUseDevServer';
+    if (flag && typeof val === 'boolean') val = Number(val);
+    if (!Number.isSafeInteger(val) || val < 0 || (flag && val > 1)) return;
+    return val;
+  }
+  let askToShare = false;
+  let cellularHandler = null;
+  $('share').addEventListener('click', () => { askToShare = true; });
+  $('cellular').addEventListener('click', () => { if (cellularHandler) cellularHandler(); });
+  function start() {
+    ++generation;
+    cancel();
+    const current = generation;
+    let stopped = false, attempts = 0, closing = false, cellularAllowed = false;
+    let lastProgress = 0, entered = 0, catalogTries = 0, lastRequest = 0;
+    let reports = 0, lastReport = 0, pageReply = -1, stateReply = -1, finishedReply = -1;
+    const finalizing = state => state === 22 || state === 23;
+    const values = Object.create(null);
+    cellularHandler = () => {
+      if (generation !== current || values.CDNIStateEnum !== 31 || cellularAllowed) return;
+      cellularAllowed = true;
+      $('cellular').disabled = true;
+      try {
+        window.jsBridge.post('CDNI_SetAllowCellularDownload', '');
+      } catch (_) {
+        cellularAllowed = false;
+        $('cellular').disabled = false;
+        message('移动数据请求失败', '游戏未能开启移动数据下载。请连接 Wi-Fi 或稍后重试。');
+        return;
+      }
+      if (stopped) start();
+      else message('已允许移动数据', '正在等待游戏继续下载，请稍候。');
+    };
+    // LocalPlay reads numeric status only from this bundled page.
+    window.wzmInstallStatus = () => {
+      $('share').hidden = false;
+      const share = askToShare;
+      askToShare = false;
+      return [current, values.CDNIStateEnum ?? -1, catalogTries,
+              Math.floor((values.GetDownloadedSizeInBytes ?? 0) / 1048576),
+              Math.ceil((values.GetTotalSizeToDownload ?? 0) / 1048576),
+              +stopped, +share, values.isPreloginFencePassed ?? -1, values.isCDNIFinished ?? -1, reports];
+    };
+    function message(title, detail) {
+      $('title').textContent = title;
+      $('detail').textContent = detail;
+    }
+    function stop(title, detail) {
+      stopped = true;
+      cancel();
+      message(title, detail);
+      $('check').disabled = false;
+    }
+    function render(key) {
+      const state = values.CDNIStateEnum;
+      const page = values.isPreloginFencePassed;
+      const total = values.GetTotalSizeToDownload, have = values.GetDownloadedSizeInBytes;
+      $('status').textContent = ['资源 ' + (state ?? '…'), values.CDNIStateString,
+        '启动界面 ' + (page === 1 ? '就绪' : page === 0 ? '等待' : '…')].filter(Boolean).join('  /  ');
+      // A fast first callback may precede the engine's server choice prompt.
+      // Retry only on a fresh state-4 response. Never grant data use here.
+      if (state === 4 && key === 'CDNIStateEnum' && catalogTries < 3 &&
+          (!catalogTries || attempts - lastRequest >= 6)) {
+        ++catalogTries;
+        lastRequest = attempts;
+        try { window.jsBridge.post('CDNI_UseProdServer', ''); }
+        catch (_) {
+          stop('资源服务暂不可用', '游戏未能打开资源目录。可稍后重新检查。');
+          return;
+        }
+      }
+      $('cellular').hidden = state !== 31;
+      if (state === 4 || state === 31) {
+        $('bar').hidden = true;
+        const waiting = attempts - entered;
+        if (waiting >= 6) $('check').disabled = false;
+        if (state === 31) {
+          $('cellular').disabled = cellularAllowed;
+          if (cellularAllowed) {
+            message('已允许移动数据', '正在等待游戏继续下载，请稍候。');
+          } else {
+            const size = total > 0 ? ('约 ' + (total / 1073741824).toFixed(2) + ' GiB') : '游戏资源';
+            message('请连接 Wi-Fi', '正在等待网络确认。连接 Wi-Fi 后点“重新检查”，或点“使用移动数据”继续下载' + size + '。');
+          }
+        } else {
+          message('正在连接资源服务', waiting < 12 ? '正在检查资源目录，请稍候。' :
+                  '仍未收到确认。请检查游戏联网权限，连接可用的 Wi-Fi 后点“重新检查”。');
+        }
+        return;
+      }
+      if (postInstall(state) && values.isCDNIFinished === 1) {
+        $('bar').hidden = true;
+        if (page !== 1) {
+          message('资源安装完成', '正在等待游戏确认启动界面已就绪。');
+          return;
+        }
+        if (closing) return;
+        closing = true;
+        message('启动就绪', '正在返回原生游戏。');
+        later(() => {
+          if (stopped || generation !== current) return;
+          if (Math.min(stateReply,finishedReply,pageReply) < attempts-1 ||
+              !postInstall(values.CDNIStateEnum) || values.isCDNIFinished !== 1 ||
+              values.isPreloginFencePassed !== 1) { closing = false; return; }
+          cancel();
+          stopped = true;
+          try {
+            window.jsBridge.post('closeWebView', '');
+            later(() => stop('启动页仍在显示', '游戏尚未切换界面。可重新检查状态。'), 5000);
+          } catch (_) { stop('无法返回游戏', '启动页关闭请求未成功。'); }
+        }, 3200);
+        return;
+      }
+      if (failed(state) && values.isCDNIFinished !== 1) {
+        stop('资源安装中断', '游戏未能完成资源安装。请检查本机资源后重试。');
+        return;
+      }
+      if (finalizing(state)) {
+        const waiting = attempts - entered;
+        $('bar').hidden = true;
+        $('check').disabled = waiting < 6;
+        message(state === 22 ? '正在完成资源安装' : '正在准备启动',
+          waiting < 15 ? '游戏正在整理本机资源，请保持在前台。' :
+          waiting < 45 ? '仍在等待游戏确认。可轻点“重新检查”，无需长按。' :
+          '已等待 ' + waiting + ' 秒。可点“分享日志”反馈，游戏会继续检查。');
+        return;
+      }
+      if (total > 0 && have >= 0 && have <= total) {
+        $('bar').hidden = false;
+        $('bar').value = have / total;
+        $('detail').textContent = [have, total].map(n => (n / 1048576).toFixed(1)).join(' / ') + ' MiB';
+      }
+    }
+    function poll() {
+      if (stopped || current !== generation) return;
+      const bridge = window.jsBridge;
+      ++attempts;
+      const state = values.CDNIStateEnum;
+      const stillWorking = finalizing(state) && stateReply >= attempts-2;
+      if (attempts - lastProgress > 90 && !stillWorking) {
+        if (values.CDNIStateEnum === 4 || values.CDNIStateEnum === 31) {
+          stop(values.CDNIStateEnum === 4 ? '资源服务未响应' : '请连接 Wi-Fi',
+               '请检查联网权限并更换 Wi-Fi 后重新检查。如仍无法继续，请反馈右下角的状态。');
+          return;
+        }
+        stop('等待超时', '游戏未确认启动完成。请记录右下角状态后重新检查。');
+        return;
+      }
+      if (attempts > 10 && !Object.keys(values).length) {
+        $('status').textContent = bridge ? '未收到状态回调' : '安装接口不可用';
+        stop('未收到游戏状态', '请重新检查引擎是否可以响应。');
+        return;
+      }
+      later(poll, 1000);
+      if (!bridge || typeof bridge.query !== 'function' || typeof bridge.post !== 'function') return;
+      if (!ready) {
+        try { bridge.post('sysReady', ''); ready = true; } catch (_) { return; }
+      }
+      // Some launches acknowledge the first UI-ready event only after
+      // ExitInstallStage. Reannounce only on fresh negative replies.
+      const retryPage = (finalizing(state) || postInstall(state)) && reports < 3 &&
+        attempts - lastReport >= (reports === 1 ? 8 : 16) && stateReply >= attempts-1;
+      if ((!reports || retryPage) && attempts > 1 && pageReply >= attempts-1 &&
+          values.isPreloginFencePassed === 0) {
+        // Mirror the supplied start page's local pre-login UI completion event.
+        // This does not sign into a service. Wait for the engine to acknowledge it.
+        try { bridge.post('passPreloginFence', ''); ++reports; lastReport = attempts; } catch (_) {}
+      }
+      for (const key of fields) {
+        if (stopped) return;
+        const name = 'wzmStatus' + key + current;
+        window[name] = input => {
+          if (stopped || current !== generation) return;
+          const v = valueOf(key, input);
+          if (v === undefined) return;
+          if (key === 'CDNIStateEnum') stateReply = attempts;
+          if (key === 'isCDNIFinished') finishedReply = attempts;
+          if (key === 'isPreloginFencePassed') pageReply = attempts;
+          if (key === 'CDNIStateEnum' && values[key] !== v) {
+            if (values[key] === 4 || values[key] === 31 || finalizing(values[key])) {
+              $('check').disabled = true;
+              message('正在检查资源', '正在向游戏查询安装状态。');
+            }
+            entered = attempts;
+            lastProgress = attempts;
+          }
+          if (key === 'GetDownloadedSizeInBytes' && v > (values[key] ?? 0)) lastProgress = attempts;
+          values[key] = v;
+          render(key);
+        };
+        try { bridge.query('tos', key, name); } catch (_) {}
+      }
+    }
+    $('bar').hidden = true;
+    $('cellular').hidden = true;
+    $('cellular').disabled = false;
+    $('check').disabled = true;
+    $('status').textContent = '等待引擎响应';
+    message('正在检查资源', '正在向游戏查询安装状态。');
+    poll();
+  }
+  $('check').addEventListener('click', start);
+  start();
+})();
+</script>
+</body>
+</html>

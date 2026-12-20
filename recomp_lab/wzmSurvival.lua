@@ -276,14 +276,19 @@ function S.shopAllowed()
  if (tonumber(pget('health')) or 0)<=0 then return false end
  local d=nearest(st.lastSv) return d~=nil and d<=S.STATION_RADIUS
 end
+-- The shop and survival scripts load before the UI dictionary and G.tr.
+local function tr(value)
+ local G=rawget(_G,'ProjectWZMGfx')
+ return G and G.tr and G.tr(value) or value
+end
 local function stationLine(sv)
  local d,dx,dy,p=nearest(sv) if not d then return '' end
- if d<=S.STATION_RADIUS then return 'BUY STATION  -  PRESS B / D-PAD DOWN' end
+ if d<=S.STATION_RADIUS then return tr('BUY STATION  -  PRESS B / D-PAD DOWN') end
  local yaw=tonumber(p[5]) or 0
  local rel=math.deg(math.atan2(dy,dx))-yaw
  while rel>180 do rel=rel-360 end while rel<-180 do rel=rel+360 end
  local dir=(math.abs(rel)<=30 and 'AHEAD') or (rel>30 and rel<150 and '<  LEFT') or (rel<-30 and rel>-150 and 'RIGHT  >') or 'BEHIND'
- return string.format('BUY STATION  %d m  %s',math.floor(d*0.0254+0.5),dir)
+ return string.format(tr('BUY STATION  %d m  %s'),math.floor(d*0.0254+0.5),tr(dir))
 end
 -- HUD ------------------------------------------------------------------------------------------------------------------
 local ACC,WHT=15000660,16777215
@@ -309,13 +314,17 @@ local function hud(root,menuUp)
  local c=st.hudCache
  local s=S.state()
  local line
- if s.phase=='wave' then line=string.format('WAVE %d   |   ENEMIES LEFT %d   |   %s   |   LIVES %d',s.wave,s.killsLeft,fmtCash(s.cash),s.lives)
- elseif s.phase=='intermission' then line=string.format('%s %d   |   %s   |   LIVES %d',s.wave==0 and 'FIRST WAVE IN' or 'NEXT WAVE IN',s.intermissionLeft,fmtCash(s.cash),s.lives)
- else line=string.format('GAME OVER   |   WAVE %d   |   %d KILLS',s.wave,s.kills) end
+ if s.phase=='wave' then line=string.format(tr('WAVE %d   |   ENEMIES LEFT %d   |   %s   |   LIVES %d'),s.wave,s.killsLeft,fmtCash(s.cash),s.lives)
+ elseif s.phase=='intermission' then line=string.format(tr('%s %d   |   %s   |   LIVES %d'),tr(s.wave==0 and 'FIRST WAVE IN' or 'NEXT WAVE IN'),s.intermissionLeft,fmtCash(s.cash),s.lives)
+ else line=string.format(tr('GAME OVER   |   WAVE %d   |   %d KILLS'),s.wave,s.kills) end
  if c.line~=line then c.line=line st.hudLine:setText(line) end
  local b,sub='',''
  if st.banner and now()<st.bannerUntil then b=st.banner sub=st.bannerSub or '' end
- if s.phase=='over' then b='GAME OVER' sub=string.format('YOU SURVIVED %d WAVE%s  -  %d KILLS',math.max(0,s.wave-1),s.wave-1==1 and '' or 'S',s.kills) end
+ if s.phase=='over' then
+  local waves=math.max(0,s.wave-1)
+  b=tr('GAME OVER')
+  sub=string.format(tr(waves==1 and 'YOU SURVIVED %d WAVE  -  %d KILLS' or 'YOU SURVIVED %d WAVES  -  %d KILLS'),waves,s.kills)
+ end
  if c.b~=b then c.b=b st.hudBanner:setText(b) end
  if c.sub~=sub then c.sub=sub st.hudSub:setText(sub) end
  local sl=(s.phase~='over' and (tonumber(pget('health')) or 0)>0) and stationLine(st.lastSv) or ''
@@ -327,12 +336,12 @@ local function banner(t,sub,secs) st.banner=t st.bannerSub=sub st.bannerUntil=no
 -- wave logic -----------------------------------------------------------------------------------------------------------
 local function startWave(sv)
  st.wave=(st.wave or 0)+1 st.phase='wave' st.kills0=tonumber(sv.k) or 0 st.killsLeft=S.QUOTA(st.wave)
- banner('WAVE '..st.wave,S.QUOTA(st.wave)..' ENEMIES',4) log('wave '..st.wave..' start, quota '..S.QUOTA(st.wave))
+ banner(string.format(tr('WAVE %d'),st.wave),string.format(tr('%d ENEMIES'),S.QUOTA(st.wave)),4) log('wave '..st.wave..' start, quota '..S.QUOTA(st.wave))
  emit('wave_start',st.wave)
 end
 local function endWave()
  local bonus=S.WAVE_BONUS(st.wave) st.cash=st.cash+bonus st.phase='intermission' st.restUntil=now()+S.INTERMISSION
- banner('WAVE '..st.wave..' SURVIVED','+'..fmtCash(bonus)..' BONUS',5) log('wave '..st.wave..' cleared, bonus '..bonus)
+ banner(string.format(tr('WAVE %d SURVIVED'),st.wave),string.format(tr('+%s BONUS'),fmtCash(bonus)),5) log('wave '..st.wave..' cleared, bonus '..bonus)
  emit('wave_end',st.wave) emit('cash',st.cash)
  local sh=rawget(_G,'WZMShop') if type(sh)=='table' and sh.autoOpen and sh.open then pcall(sh.open) end
 end
@@ -460,7 +469,7 @@ function S.tick(cfg,top,name)
    local sh=rawget(_G,'WZMShop')
    if type(sh)=='table' and sh.toggle then
     if (sh.isOpen and sh.isOpen()) or S.shopAllowed() then pcall(sh.toggle) log('shop key')
-    else banner('NO BUY STATION HERE','FIND THE BUY STATION ON YOUR HUD',2) end
+    else banner(tr('NO BUY STATION HERE'),tr('FIND THE BUY STATION ON YOUR HUD'),2) end
    end
   end
   st.dpadSeq=dq

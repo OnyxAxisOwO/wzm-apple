@@ -4,6 +4,12 @@
 #pragma once
 #include <stdint.h>
 
+#ifdef WZM_IOS
+#define RT_MAX_PTR 8
+#else
+#define RT_MAX_PTR 4
+#endif
+
 /* one queued host event */
 enum { RT_IN_TOUCH = 0, RT_IN_KEY = 1, RT_IN_MOUSE = 2 };   /* mouse: action = Android action (7 hover, 8 scroll, 11/12 button press/release), meta = buttons held, scan = action button, repeat = wheel notches */
 typedef struct {
@@ -14,11 +20,34 @@ typedef struct {
     int uni, meta, scan, repeat;  /* key: unicode char, Android meta state, scan code, repeat count */
     int64_t t_ms;           /* CLOCK_MONOTONIC ms when it happened */
     int64_t due_ms;         /* not delivered before this time (spreads synthesized gestures over frames) */
+#ifdef WZM_IOS
+    /* One UIKit move can update several fingers in the same sample. */
+    unsigned from_uikit, moved;
+    float move_x[RT_MAX_PTR], move_y[RT_MAX_PTR];
+#endif
 } RtInputEv;
 int rt_input_next(RtInputEv *e, int64_t now_ms);   /* 1 = got one (FIFO; stops at the first event not yet due) */
+#ifdef WZM_IOS
+void rt_ios_push_touch(RtInputEv *e, double sample_age);
+enum { IOS_TOUCH_BEGAN, IOS_TOUCH_MOVE, IOS_TOUCH_REPAIRED, IOS_TOUCH_SENT, IOS_TOUCH_HANDLED, IOS_TOUCH_COUNTERS };
+extern unsigned rt_ios_touch_counts[IOS_TOUCH_COUNTERS];
+static inline void rt_ios_count_touch(int kind) {
+    __atomic_fetch_add(&rt_ios_touch_counts[kind],1,__ATOMIC_RELAXED);
+}
+static inline unsigned rt_ios_touch_count(int kind) {
+    return __atomic_load_n(&rt_ios_touch_counts[kind],__ATOMIC_RELAXED);
+}
+/* The final movement can arrive together with lift on a busy frame. */
+static inline int rt_ios_moved(float x,float y,float px,float py) {
+    float dx=x-px, dy=y-py;
+    return dx*dx+dy*dy>=0.25f;
+}
+void rt_ios_cancel_input(void);
+int rt_ios_next_action(int64_t now_ms);
+void rt_ios_input_wake(void);
+#endif
 
 /* the event currently being delivered, as the synthetic MotionEvent / KeyEvent report it */
-#define RT_MAX_PTR 4
 struct RtTouch { int action, idx, nptr; int ids[RT_MAX_PTR]; float xs[RT_MAX_PTR], ys[RT_MAX_PTR]; int64_t down_ms, ev_ms; };
 extern struct RtTouch rt_touch;
 struct RtKey { int action, code, uni, meta, scan, repeat; int64_t down_ms, ev_ms; int src, dev; };   /* src/dev 0 = keyboard */

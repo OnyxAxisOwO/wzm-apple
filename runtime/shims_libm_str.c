@@ -163,11 +163,15 @@ void imp_clock(Ctx *c) {
  * high-resolution waitable timer, as on Android. Counters per length class: rt_sleep_report(). */
 static volatile long long sl_n[4], sl_ns[4];   /* < 0.1 ms, < 1 ms, < 5 ms, longer */
 static volatile uint64_t sl_site[32]; static volatile long long sl_site_n[32];   /* callers of sleeps < 0.1 ms */
-static void sl_note(uint64_t lr, long long ns) {   /* development builds only */
-    if (!WZM_DEV || ns >= 100000) return;
+static void sl_note_n(uint64_t lr, long long count) {   /* development builds only */
+    if (!WZM_DEV || count <= 0) return;
     for (int i = 0; i < 32; i++) { uint64_t v = sl_site[i];
-        if (v == lr) { __atomic_add_fetch(&sl_site_n[i], 1, __ATOMIC_RELAXED); return; }
-        if (!v) { uint64_t z = 0; if (__atomic_compare_exchange_n(&sl_site[i], &z, lr, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE) || z == lr) { __atomic_add_fetch(&sl_site_n[i], 1, __ATOMIC_RELAXED); return; } } }
+        if (v == lr) { __atomic_add_fetch(&sl_site_n[i], count, __ATOMIC_RELAXED); return; }
+        if (!v) { uint64_t z = 0; if (__atomic_compare_exchange_n(&sl_site[i], &z, lr, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE) || z == lr) { __atomic_add_fetch(&sl_site_n[i], count, __ATOMIC_RELAXED); return; } } }
+}
+static void sl_note(uint64_t lr, long long ns) {
+    if (!WZM_DEV || ns >= 100000) return;
+    sl_note_n(lr, 1);
 }
 void rt_sleep_report(void) {
     if (!WZM_DEV) return;
@@ -176,6 +180,19 @@ void rt_sleep_report(void) {
             n[0], n[1], t[1] / 1e6, n[2], t[2] / 1e6, n[3], t[3] / 1e6);
     for (int i = 0; i < 32 && sl_site[i]; i++) { long long k = __atomic_exchange_n(&sl_site_n[i], 0, __ATOMIC_RELAXED);
         if (k > 1000) fprintf(stderr, "[sleep]   %lld short sleeps, the sleep wrapper called from 0x%llx\n", k, (unsigned long long)(sl_site[i] - rt_img_base)); }
+}
+static __thread unsigned tl_yield_burst;
+static __thread uint64_t tl_sl0_lr;
+static __thread long long tl_sl0_cnt;
+static inline void sl0_tally(Ctx *c) {
+    if (!WZM_DEV) return;
+    uint64_t lr = c->x[29] ? ld64(c->x[29] + 8) : c->x[30];
+    if (tl_sl0_lr == lr && tl_sl0_cnt < 255) { tl_sl0_cnt++; return; }
+    if (tl_sl0_cnt > 0) {
+        __atomic_add_fetch(&sl_n[0], tl_sl0_cnt, __ATOMIC_RELAXED);
+        sl_note_n(tl_sl0_lr, tl_sl0_cnt);
+    }
+    tl_sl0_lr = lr; tl_sl0_cnt = 1;
 }
 static void host_sleep_ns(long long ns) {
     if (WZM_DEV) { int k = ns < 100000 ? 0 : ns < 1000000 ? 1 : ns < 5000000 ? 2 : 3;
@@ -195,16 +212,36 @@ static void host_sleep_ns(long long ns) {
     WaitForSingleObject(tm, INFINITE);
 #else
     if (ns <= 0) { sched_yield(); return; }
+    tl_yield_burst = 0;
     struct timespec t = { (time_t)(ns / 1000000000), (long)(ns % 1000000000) }; nanosleep(&t, NULL);
+#endif
+}
+static inline void zero_sleep_fast(Ctx *c, const char *what) {
+    sl0_tally(c);
+#if defined(__aarch64__) && !defined(_WIN32)
+    /* Game spinlocks and job-wait loops call usleep(0) ~60k-95k times/s across cores.
+     * Avoid trapping into XNU sched_yield() on every iteration while still yielding to
+     * the OS scheduler every 8th spin so preempted lock holders are never starved. */
+    if ((++tl_yield_burst & 7u) != 0) {
+        __asm__ __volatile__("yield" ::: "memory");
+        return;
+    }
+    rt_wait_begin(c, what); sched_yield(); rt_wait_end();
+#else
+    rt_wait_begin(c, what); host_sleep_ns(0); rt_wait_end();
 #endif
 }
 void imp_nanosleep(Ctx *c) {
     long long ns = (long long)(int64_t)ld64(A(0)) * 1000000000LL + (long long)(int64_t)ld64(A(0) + 8);
+    if (__builtin_expect(ns <= 0, 0)) { zero_sleep_fast(c, "nanosleep"); RET(0); return; }
     rt_wait_begin(c, "nanosleep"); sl_note(c->x[29] ? ld64(c->x[29] + 8) : c->x[30], ns); host_sleep_ns(ns); rt_wait_end();
     RET(0);
 }
 void imp_usleep(Ctx *c) {
-    rt_wait_begin(c, "usleep"); sl_note(c->x[29] ? ld64(c->x[29] + 8) : c->x[30], (long long)(uint32_t)A(0) * 1000LL); host_sleep_ns((long long)(uint32_t)A(0) * 1000LL); rt_wait_end();
+    uint32_t us = (uint32_t)A(0);
+    if (__builtin_expect(us == 0, 1)) { zero_sleep_fast(c, "usleep"); RET(0); return; }
+    long long ns = (long long)us * 1000LL;
+    rt_wait_begin(c, "usleep"); sl_note(c->x[29] ? ld64(c->x[29] + 8) : c->x[30], ns); host_sleep_ns(ns); rt_wait_end();
     RET(0);
 }
 void imp_difftime(Ctx *c) { c->v[0] = vD((double)((int64_t)A(0) - (int64_t)A(1))); }

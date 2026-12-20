@@ -278,10 +278,22 @@ void imp_sched_setaffinity(Ctx *c) { RET(0); }
 void imp_sched_getaffinity(Ctx *c) {   /* report 8 CPUs */
     size_t n = (size_t)A(1); memset(P(2), 0, n); if (n) ((uint8_t *)P(2))[0] = 0xff; RET(0);
 }
-typedef struct { uint64_t start, arg; size_t stack; } ThreadStart;
+#ifdef WZM_IOS
+#include "ios_thread_memory.h"
+#endif
+typedef struct { uint64_t start, arg;
+#ifdef WZM_IOS
+    IOSThreadMemory mem;
+#endif
+} ThreadStart;
 static void *thread_tramp(void *p) {
     ThreadStart ts = *(ThreadStart *)p; free(p);
+#ifdef WZM_IOS
+    Ctx *c = rt_ios_adopt_thread(ts.mem);
+    if (!c) return NULL;
+#else
     Ctx *c = rt_new_thread_ctx();
+#endif
     c->x[0] = ts.arg; c->x[30] = 0;
     rt_call(c, ts.start);
     uint64_t r = c->x[0];
@@ -290,14 +302,23 @@ static void *thread_tramp(void *p) {
     return (void *)(uintptr_t)r;
 }
 void imp_pthread_create(Ctx *c) {
-    ThreadStart *ts = malloc(sizeof *ts); ts->start = A(2); ts->arg = A(3);
+    ThreadStart *ts = malloc(sizeof *ts);
+    if (!ts) { RET_PT(EAGAIN); return; }
+#ifdef WZM_IOS
+    if (!ios_thread_reserve(&ts->mem)) {
+        free(ts);
+        fprintf(stderr,"[thread] guest memory unavailable, pthread_create returning EAGAIN\n");
+        RET_PT(EAGAIN); return;
+    }
+#endif
+    ts->start = A(2); ts->arg = A(3);
     int detached = A(1) ? (ld32(A(1)) & 1) : 0;
     pthread_attr_t at; pthread_attr_init(&at);
     /* Host stack: recompiled frames are larger than ARM ones, so threads need big stacks. Leave the size unset on
      * Windows/Linux so the thread gets the executable's default (256 MB reservation, committed on demand). On macOS,
      * secondary pthreads default to only 512 KB, so reserve 64 MB (demand-paged) explicitly. */
 #ifdef WZM_IOS
-    pthread_attr_setstacksize(&at, 8 << 20);
+    pthread_attr_setstacksize(&at, 3 << 20);
 #elif defined(__APPLE__)
     pthread_attr_setstacksize(&at, 64 << 20);
 #endif
@@ -305,13 +326,21 @@ void imp_pthread_create(Ctx *c) {
     pthread_t t; int r = pthread_create(&t, &at, thread_tramp, ts);
 #ifdef WZM_IOS
     if (r != 0) {
-        pthread_attr_setstacksize(&at, 4 << 20);
+        pthread_attr_setstacksize(&at, 2 << 20);
+        r = pthread_create(&t, &at, thread_tramp, ts);
+    }
+    if (r != 0) {
+        pthread_attr_setstacksize(&at, 1 << 20);
         r = pthread_create(&t, &at, thread_tramp, ts);
     }
 #endif
     pthread_attr_destroy(&at);
     if (r == 0) { uint64_t h = 0; memcpy(&h, &t, sizeof t < 8 ? sizeof t : 8); st64(A(0), h); }
-    else { free(ts); static int nf = 0; if (nf < 20) { nf++; fprintf(stderr, "[thread] pthread_create failed: error %d (start 0x%llx)\n", r,
+    else {
+#ifdef WZM_IOS
+        ios_thread_dispose(ts->mem);
+#endif
+        free(ts); static int nf = 0; if (nf < 20) { nf++; fprintf(stderr, "[thread] pthread_create failed: error %d (start 0x%llx)\n", r,
            (unsigned long long)(A(2) - rt_img_base)); } }
     RET_PT(r);
 }

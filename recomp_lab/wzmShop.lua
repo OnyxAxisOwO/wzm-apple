@@ -76,6 +76,7 @@ if type(S)~='table' or S.v~=VERSION then
  local function log(s) st.log[#st.log+1]='log:survival shop: '..tostring(s) end
  local function get(f,...) local ok,v=pcall(f,...) if ok then return v end end
  local function gfx() local G=rawget(_G,'ProjectWZMGfx') return type(G)=='table' and G or nil end
+ local function tr(value) local G=gfx() return G and G.tr and G.tr(value) or value end
  local function inMatch() local r=false pcall(function() r=CONDITIONS.InGame() and true or false end) return r end
  local function uiReady()
   local L=rawget(_G,'LUI')
@@ -187,7 +188,7 @@ if type(S)~='table' or S.v~=VERSION then
  local function pos(e,x,y,w,h) e:SetAnchorsAndPosition(0.5,0.5,0.5,0.5,x*_1080p,(x+w)*_1080p,y*_1080p,(y+h)*_1080p) end
  local function R(p,x,y,w,h,c,a) local e=LUI.UIImage.new();pos(e,x,y,w,h);e:SetRGBFromInt(c);e:SetAlpha(a or 1);p:addElement(e);return e end
  local function T(p,v,x,y,w,h,s,left,c) local e=LUI.UIText.new();pos(e,x,y,w,h);e:SetFont(F());e:SetFontSize(s*_1080p)
-  e:SetAlignment(left and LUI.Alignment.Left or LUI.Alignment.Center);e:setText(v or '');if c then e:SetRGBFromInt(c) end;p:addElement(e);return e end
+  e:SetAlignment(left and LUI.Alignment.Left or LUI.Alignment.Center);e:setText(tr(v or ''));if c then e:SetRGBFromInt(c) end;p:addElement(e);return e end
  local function I(p,mat,x,y,w,h)
   local e=LUI.UIImage.new();pos(e,x,y,w,h);e:SetAlpha(0);p:addElement(e)
   if type(rawget(_G,'RegisterMaterial'))=='function' and type(mat)=='string' and mat~='' and pcall(function() e:setImage(RegisterMaterial(mat)) end) then e:SetAlpha(1) end
@@ -276,7 +277,7 @@ if type(S)~='table' or S.v~=VERSION then
   local cb=H(o,'WZMShopClose',650,380,280,64,function() S.close() end)
   local cf=LUI.UIImage.new();cf:SetAnchorsAndPosition(0,0,0,0,0,0,0,0);cf:SetRGBFromInt(PNL);cb:addElement(cf)
   local ct=LUI.UIText.new();ct:SetAnchorsAndPosition(0,0,0.5,0.5,0,0,-14*_1080p,14*_1080p);ct:SetFont(F());ct:SetFontSize(28*_1080p)
-  ct:SetAlignment(LUI.Alignment.Center);ct:setText('CLOSE');cb:addElement(ct)
+  ct:SetAlignment(LUI.Alignment.Center);ct:setText(tr('CLOSE'));cb:addElement(ct)
   R(o,-1200,488,2400,52,DRK,0.9)
   T(o,'A / CLICK  BUY        D-PAD  SELECT        LB / RB  CATEGORY        B / ESC  CLOSE        CONTROLLER: HOLD VIEW FOR MENU CONTROL',-900,500,1800,28,22,true,14540253)
   -- the game's LUI input events, while the page is up (keyboard / controller, if the engine sends them to the HUD)
@@ -290,13 +291,13 @@ if type(S)~='table' or S.v~=VERSION then
  -- per tick: header, prices (affordable / locked), focus frame, toast. Only changed values touch the engine.
  local function update(s)
   local W=st.W if not W then return end
-  setT(W.wave,s.phase=='intermission' and ('NEXT: WAVE '..(s.wave+1)) or ('WAVE '..s.wave))
+  setT(W.wave,s.phase=='intermission' and string.format(tr('NEXT: WAVE %d'),s.wave+1) or string.format(tr('WAVE %d'),s.wave))
   setT(W.cash,money(s.cash))
   local ph
-  if s.phase=='intermission' then local l=math.max(0,math.floor(s.left or 0)) ph=string.format('INTERMISSION  %d:%02d',math.floor(l/60),l%60)
-  elseif s.phase=='over' then ph='GAME OVER'
-  else ph='WAVE IN PROGRESS'..(s.killsLeft and ('  -  '..s.killsLeft..' ENEMIES LEFT') or '') end
-  if s.lives then ph=ph..'  -  LIVES '..s.lives end
+  if s.phase=='intermission' then local l=math.max(0,math.floor(s.left or 0)) ph=string.format(tr('INTERMISSION  %d:%02d'),math.floor(l/60),l%60)
+  elseif s.phase=='over' then ph=tr('GAME OVER')
+  else ph=tr('WAVE IN PROGRESS')..(s.killsLeft and ('  -  '..string.format(tr('%d ENEMIES LEFT'),s.killsLeft)) or '') end
+  if s.lives then ph=ph..'  -  '..string.format(tr('LIVES %d'),s.lives) end
   setT(W.phase,ph)
   for _,cd in ipairs(W.cards) do
    local it=cd.it
@@ -304,15 +305,15 @@ if type(S)~='table' or S.v~=VERSION then
    local poor=s.cash<it.price
    setC(cd.price,(locked or poor) and GRY or ACC)
    setA(cd.lockBg,locked and 0.65 or (poor and 0.35 or 0))
-   setT(cd.lock,locked and ('WAVE '..it.minWave) or '')
+   setT(cd.lock,locked and string.format(tr('WAVE %d'),it.minWave) or '')
    setC(cd.edge,cd.i==st.idx and WHT or EDGE)
   end
   local t=curTab() local it=t and t.items[st.idx]
   if it then
-   local why=(it.minWave>s.unlock and ('UNLOCKS AT WAVE '..it.minWave)) or (s.cash<it.price and 'NOT ENOUGH CASH') or 'A / CLICK TO BUY'
-   setT(W.detail,it.name..'   '..money(it.price)..'   -   '..why)
+   local why=(it.minWave>s.unlock and string.format(tr('UNLOCKS AT WAVE %d'),it.minWave)) or tr(s.cash<it.price and 'NOT ENOUGH CASH' or 'A / CLICK TO BUY')
+   setT(W.detail,tr(it.name)..'   '..money(it.price)..'   -   '..why)
   else setT(W.detail,'') end
-  if st.toast and st.n<=st.toast.untilN then setT(W.toast,st.toast.text) setC(W.toast,st.toast.c)
+  if st.toast and st.n<=st.toast.untilN then setT(W.toast,tr(st.toast.text)) setC(W.toast,st.toast.c)
   else setT(W.toast,'') end
   st.focusDirty=false
  end
@@ -341,7 +342,7 @@ if type(S)~='table' or S.v~=VERSION then
   local W=api() local t=curTab() local it=t and t.items[st.idx]
   if not W or not it then return end
   local s=readState(W)
-  if it.minWave>s.unlock then toast('UNLOCKS AT WAVE '..it.minWave,RED) return end
+  if it.minWave>s.unlock then toast(string.format(tr('UNLOCKS AT WAVE %d'),it.minWave),RED) return end
   if s.cash<it.price then toast('NOT ENOUGH CASH',RED) return end
   if type(W.canGive)=='function' then local ok,can,why=pcall(W.canGive,it.kind,it.id)
    if ok and can==false then
@@ -362,7 +363,7 @@ if type(S)~='table' or S.v~=VERSION then
   end
   -- true may only mean "queued" (wzmSurvival.lua: the give runs on the server frame); a later 'give' event with
   -- ok=false (price refunded by the waves side) replaces this toast
-  if okG and got then toast('PURCHASED: '..it.name,ACC) log('bought '..it.kind..' '..tostring(it.id)..' for '..it.price) return end
+  if okG and got then toast(string.format(tr('PURCHASED: %s'),tr(it.name)),ACC) log('bought '..it.kind..' '..tostring(it.id)..' for '..it.price) return end
   if not okG then err=got end
   log('give '..it.kind..' '..tostring(it.id)..' failed: '..tostring(err))
   toast('NOT AVAILABLE',RED)
@@ -476,7 +477,7 @@ if type(S)~='table' or S.v~=VERSION then
     pcall(LUI.FlowManager.RequestLeaveMenu,menu) st.openNext=true end)
    local f=LUI.UIImage.new();f:SetAnchorsAndPosition(0,0,0,0,0,0,0,0);f:SetRGBFromInt(ACC);b:addElement(f)
    local t=LUI.UIText.new();t:SetAnchorsAndPosition(0,0,0.5,0.5,0,0,-14*_1080p,14*_1080p);t:SetFont(F());t:SetFontSize(28*_1080p)
-   t:SetAlignment(LUI.Alignment.Center);t:setText('SURVIVAL SHOP');t:SetRGBFromInt(DRK);b:addElement(t)
+   t:SetAlignment(LUI.Alignment.Center);t:setText(tr('SURVIVAL SHOP'));t:SetRGBFromInt(DRK);b:addElement(t)
   end)
   log('SURVIVAL SHOP button added to '..tostring(top.name))
  end
@@ -494,7 +495,7 @@ if type(S)~='table' or S.v~=VERSION then
   end
   if st.prompt then
    setA(st.prompt,show and 1 or 0)
-   if show then local l=math.max(0,math.floor(s.left or 0)) setT(st.prompt.t,string.format('%s     %d:%02d',S.promptText or '',math.floor(l/60),l%60)) end
+   if show then local l=math.max(0,math.floor(s.left or 0)) setT(st.prompt.t,string.format('%s     %d:%02d',tr(S.promptText or ''),math.floor(l/60),l%60)) end
   end
  end
 
@@ -511,7 +512,7 @@ if type(S)~='table' or S.v~=VERSION then
     local d=select(1,...)
     if type(d)=='table' and d.ok==false then
      local nm=tostring(d.id or '') for _,t in ipairs(st.tabs or {}) do for _,it in ipairs(t.items) do if it.kind==d.kind and it.id==d.id then nm=it.name end end end
-     toast(nm..': NOT AVAILABLE - REFUNDED',RED) log('give failed later: '..tostring(d.kind)..' '..tostring(d.id)..' '..tostring(d.msg))
+     toast(string.format(tr('%s: NOT AVAILABLE - REFUNDED'),tr(nm)),RED) log('give failed later: '..tostring(d.kind)..' '..tostring(d.id)..' '..tostring(d.msg))
     end
    end
   end)

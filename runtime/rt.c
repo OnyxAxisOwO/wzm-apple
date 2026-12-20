@@ -852,7 +852,12 @@ uint32_t crc32_upd(uint32_t crc, uint64_t v, unsigned bytes, int castagnoli) {
 }
 
 /* ---------------- per-thread guest state ---------------- */
+#ifdef WZM_IOS
+#include "ios_thread_memory.h"
+#define GUEST_STACK IOS_GUEST_STACK
+#else
 #define GUEST_STACK (8u << 20)
+#endif
 #define TLS_SIZE 0x10000
 
 /* ---------------- guest thread registry (for status reports) ---------------- */
@@ -1265,10 +1270,25 @@ void rt_hitch_frame(void) {
     fflush(stderr);
 }
 #endif
+#ifdef WZM_IOS
+Ctx *rt_new_thread_ctx(void) {
+    IOSThreadMemory m;
+    if (!ios_thread_reserve(&m)) {
+        fprintf(stderr,"[thread] guest memory unavailable\n");
+        return NULL;
+    }
+    return rt_ios_adopt_thread(m);
+}
+Ctx *rt_ios_adopt_thread(IOSThreadMemory m) {
+    _Static_assert(IOS_GUEST_TLS == TLS_SIZE, "guest TLS size");
+    Ctx *c=m.ctx;
+    uint8_t *stack=m.stack, *tls=m.tls;
+#else
 Ctx *rt_new_thread_ctx(void) {
     Ctx *c = calloc(1, sizeof *c);
     uint8_t *stack = malloc(GUEST_STACK);
     uint8_t *tls = calloc(1, TLS_SIZE);
+#endif
     c->sp = ((uint64_t)(uintptr_t)(stack + GUEST_STACK) - 64) & ~15ull;
     c->tpidr = (uint64_t)(uintptr_t)(tls + TLS_SIZE / 2);           /* bionic TLS slots live around TPIDR_EL0 */
     uint64_t canary = 0x5a3c9e1d7b2f4801ull;                       /* TLS_SLOT_STACK_GUARD (slot 5) */
@@ -1288,6 +1308,9 @@ Ctx *rt_new_thread_ctx(void) {
         rt_me = t; }
     __atomic_store_n(&rt_threads_lk, 0, __ATOMIC_RELEASE);
     if (id >= 0) { extern void rt_write_proctask(void); rt_write_proctask(); }
+#ifdef WZM_IOS
+    else { ios_thread_dispose(m); fprintf(stderr,"[thread] registry full\n"); return NULL; }
+#endif
     return c;
 }
 /* A guest thread is finished (its start routine returned or it called pthread_exit, after the key destructors ran):
@@ -1305,7 +1328,11 @@ void rt_release_thread_ctx(Ctx *c) {
     __atomic_store_n(&rt_threads_lk, 0, __ATOMIC_RELEASE);
     rt_me = NULL;
     extern void rt_remove_proctask(int tid); rt_remove_proctask(tid);
+#ifdef WZM_IOS
+    ios_thread_dispose((IOSThreadMemory){c,stack,tls});
+#else
     free(stack); free(tls); free(c);
+#endif
 }
 
 
@@ -1729,7 +1756,7 @@ static void crash_sig(int sig, siginfo_t *si, void *uc_) {
                  pc, (uint64_t)(uintptr_t)si->si_addr);
 #ifdef WZM_IOS
     fflush(stderr);
-    usleep(25000000);
+    usleep(1000000);
 #endif
     signal(sig, SIG_DFL); raise(sig);
 }
@@ -1968,15 +1995,41 @@ uint64_t rt_emutls(Ctx *c, uint64_t k) {
     if (r) { ek[h] = k; ev[h] = r; }
     return r;
 }
+#ifdef WZM_IOS
+#include "ios_loading.h"
+#include "ios_pmem.inc"
+static int ios_content_stage = -1;
+int rt_ios_content_stage(void) { return __atomic_load_n(&ios_content_stage,__ATOMIC_RELAXED); }
+#endif
+#ifdef __APPLE__
+#include "ios_shader_variant.inc"
+#endif
 static __attribute__((noinline)) int rt_fn_hook_slow(Ctx *c, uint64_t off) {   /* every other hook ([hookfast] below) */
     char b[2300];
     switch (off) {
     case 0x1cb830c: {   /* LUI (Lua UI / HUD) frame update (called from the client frame 0x1ad0ce8): ~24 % of the main thread in
                          * Verdansk at ~180 fps. [perf] ui_rate = N (Hz, 0 = every frame) runs it at most N times a second;
-                         * skipped frames keep the last UI state. Re-read every second. */
-        static int hz = -1; static uint64_t next_cfg = 0, last = 0; uint64_t now = rt_now_us();
-        if (now >= next_cfg) { extern int rt_setting_int(const char *, const char *, int); const char *e = getenv("WZM_UI_RATE");
-                               hz = e ? atoi(e) : rt_setting_int("perf", "ui_rate", 0); next_cfg = now + 1000000; }
+                         * skipped frames keep the last UI state. Re-read every second.
+                         * On macOS, when unset (-1), default to 60 Hz in-match (keeping menus at full refresh) so high-FPS
+                         * gameplay does not burn ~22 % of WZM_Main updating HUD widgets 190-240 times/s. */
+        static int cfg_hz = -2; static uint64_t next_cfg = 0, last = 0; uint64_t now = rt_now_us();
+        if (now >= next_cfg) {
+            extern int rt_setting_int(const char *, const char *, int);
+            const char *e = getenv("WZM_UI_RATE");
+#if defined(__APPLE__) && !defined(WZM_IOS)
+            cfg_hz = (e && *e) ? atoi(e) : rt_setting_int("perf", "ui_rate", -1);
+#else
+            cfg_hz = e ? atoi(e) : rt_setting_int("perf", "ui_rate", 0);
+#endif
+            next_cfg = now + 1000000;
+        }
+        int hz = cfg_hz;
+#if defined(__APPLE__) && !defined(WZM_IOS)
+        if (hz < 0) {
+            int in_match = rt_img_base && *(volatile int32_t *)HP(rt_img_base + 0xba11cb8) == 0;
+            hz = in_match ? 60 : 0;
+        }
+#endif
         if (hz <= 0) return 0;
         uint64_t period = 1000000ull / (uint64_t)hz;
         if (last && now - last < period - period / 8) return 1;
@@ -2480,6 +2533,93 @@ static __attribute__((noinline)) int rt_fn_hook_slow(Ctx *c, uint64_t off) {   /
         uint16_t bits = (uint16_t)(32 - __builtin_clz(use & 0xffff));
         *(uint16_t *)(uintptr_t)c->x[4] = bits; c->x[0] = use; return 1;
     }
+#ifdef WZM_IOS
+    case 0x17151f8: return ios_pmem_init(c, off);
+    case 0x17171c0: return ios_virtual_init(c, off);
+    case 0x1715320: ios_virtual_reserve(c); return 0;
+    case 0x24c2adc: {   /* StreamVA init: reserves 1.75 GB + 7.00 GB sparse virtual pools out of the paged VA pool.
+                         * Without com.apple.developer.kernel.extended-virtual-addressing (free Apple ID), iOS caps
+                         * the paged pool to ~4.5-5.5 GB total, so compact these two sparse pools to fit cleanly.
+                         * Also patch the rodata sub-pool split constant at IMG(0x49cba0)[0] (default 768 MB = 0x30000000):
+                         * f_2489140 splits pool0 into [p0, p0 + split0] and [p0 + split0, p0 + sz0] (which f_24c22b0
+                         * requires to be >= 128 MB). Leaving split0 > sz0 underflows (sz0 - split0) and causes
+                         * StreamVA to overwrite subsequent VA pools (including DB Zone)! */
+        extern uint64_t rt_ios_shrunk_pool_size(void);
+        uint64_t shrunk = rt_ios_shrunk_pool_size();
+        if (!shrunk) return 0;
+        uint64_t dst = c->x[0];
+        uint64_t saved_lr = c->x[30];
+        uint64_t sz0, split0, sz1;
+        if (shrunk >= (5376ULL << 20)) {
+            sz0 = 0x18000000ull; split0 = 0x08000000ull; sz1 = 0x4c000000ull; /* 384 MB (128+256), 1216 MB GPU */
+        } else if (shrunk >= (5ULL << 30)) {
+            sz0 = 0x18000000ull; split0 = 0x08000000ull; sz1 = 0x40000000ull; /* 384 MB (128+256), 1024 MB GPU */
+        } else if (shrunk >= (4992ULL << 20)) {
+            sz0 = 0x16000000ull; split0 = 0x06000000ull; sz1 = 0x3a000000ull; /* 352 MB (96+256),   928 MB GPU */
+        } else if (shrunk >= (4864ULL << 20)) {
+            sz0 = 0x16000000ull; split0 = 0x06000000ull; sz1 = 0x30000000ull; /* 352 MB (96+256),   768 MB GPU */
+        } else if (shrunk >= (4500ULL << 20)) {
+            sz0 = 0x14000000ull; split0 = 0x04000000ull; sz1 = 0x28000000ull; /* 320 MB (64+256),   640 MB GPU */
+        } else if (ios_stream_extra && shrunk == (4ull << 30)) {
+            /* The 4 GiB layout has 69.5 MiB left after the original
+             * reservations. Leave 21.5 MiB unused at the end. */
+            sz0 = 288ull << 20; split0 = 64ull << 20; sz1 = 512ull << 20;
+        } else {
+            sz0 = 0x10000000ull; split0 = 0x04000000ull; sz1 = 0x18000000ull; /* 256 MB (64+192),   384 MB GPU */
+        }
+        uint64_t *split_slot = (uint64_t *)(uintptr_t)(rt_img_base + 0x49cba0);
+        uint64_t old_split0 = *split_slot;
+        *split_slot = split0;
+        c->x[0] = 0; c->x[1] = sz0; c->x[2] = 0;
+        rt_call(c, rt_img_base + 0x17112ec);
+        uint64_t p0 = c->x[0];
+        c->x[0] = 0; c->x[1] = sz1; c->x[2] = 0;
+        rt_call(c, rt_img_base + 0x17112ec);
+        uint64_t p1 = c->x[0];
+        *(uint64_t *)(uintptr_t)(dst + 0)  = p0;
+        *(uint64_t *)(uintptr_t)(dst + 8)  = sz0;
+        *(uint64_t *)(uintptr_t)(dst + 16) = p1;
+        *(uint64_t *)(uintptr_t)(dst + 24) = sz1;
+        c->x[30] = saved_lr;
+        fprintf(stderr, "[mm] iOS compact StreamVA: pool0=%#llx (%llu MB, split=%#llx->%#llx), pool1=%#llx (%llu MB)\n",
+                (unsigned long long)p0, (unsigned long long)(sz0 >> 20),
+                (unsigned long long)old_split0, (unsigned long long)split0,
+                (unsigned long long)p1, (unsigned long long)(sz1 >> 20));
+        return 1;
+    }
+    case 0x17112ec: {   /* Mem_Paged_ReserveVirtual(pool, size, name): log & clamp huge sparse DB Zone reserve on iOS */
+        extern uint64_t rt_ios_shrunk_pool_size(void);
+        uint64_t shrunk = rt_ios_shrunk_pool_size();
+        if (!shrunk) return 0;
+        uint64_t orig = c->x[1];
+        if (orig == 0x5dc00000ull) {
+            if (shrunk >= (5376ULL << 20))      c->x[1] = 0x28000000ull; /* 640 MB */
+            else if (shrunk >= (5ULL << 30))    c->x[1] = 0x24000000ull; /* 576 MB */
+            else if (shrunk >= (4992ULL << 20)) c->x[1] = 0x26000000ull; /* 608 MB */
+            /* A 544 MiB DB exhausted the free list (12185-15) with the
+             * initial Escape zones. Move 64 MiB from StreamVA and use 32
+             * MiB of slack, leaving >37 MiB after the final reservation. */
+            else if (shrunk >= (4864ULL << 20)) c->x[1] = 0x28000000ull; /* 640 MB */
+            else if (shrunk >= (4500ULL << 20)) c->x[1] = 0x20000000ull; /* 512 MB */
+            else                                c->x[1] = 0x14000000ull; /* 320 MB */
+            c->x[1] += ios_db_extra;
+            /* Keep DB Zone's initial free-list block count (IMG(0x48ae70)+12, default 0x17700 = 1500 MB / 16 KB)
+             * in sync with the clamped reservation so f_fe8188 can never allocate past the end of DB Zone. */
+            uint32_t *db_pages = (uint32_t *)(uintptr_t)(rt_img_base + 0x48ae70 + 12);
+            uint32_t old_pages = *db_pages;
+            uint32_t new_pages = (uint32_t)(c->x[1] >> 14);
+            *db_pages = new_pages;
+            fprintf(stderr, "[mm] iOS DB Zone free-list pages: %#x -> %#x (%llu MB)\n",
+                    old_pages, new_pages, (unsigned long long)(c->x[1] >> 20));
+        }
+        uint64_t cur = *(uint64_t *)(uintptr_t)(rt_img_base + 0x7114fa8);
+        fprintf(stderr, "[mm] iOS ReserveVirtual(pool=%u, req=%#llx -> %#llx, cur=%#llx / %#llx, lr=%#llx)\n",
+                (unsigned)c->x[0], (unsigned long long)orig, (unsigned long long)c->x[1],
+                (unsigned long long)cur, (unsigned long long)shrunk,
+                (unsigned long long)(c->x[30] - rt_img_base));
+        return 0;
+    }
+#endif
     case 0x1716514: {   /* engine memory arena create(size, name, ?, ?): reserves size (rounded to 16 KB), commits on use.
                          * Logged once per name. A full arena stops the game with "Memory Error: 12200 - 6"
                          * (Verdansk with a 100-player lobby). [debug] arena_scale = "name:factor,name:factor" or the
@@ -2589,6 +2729,10 @@ static __attribute__((noinline)) int rt_fn_hook_slow(Ctx *c, uint64_t off) {   /
                        /* auto (-1): base for every map. Verdansk starts with it because defaultLua.lua asks for the tier's
                         * map name (mp_mgl_verdansk_base); its terrain colours were wrong until the 3D ASTC uploads were
                         * fixed (shims_vulkan.c, 2026-11-30). */
+#ifdef WZM_IOS
+                       extern int rt_ios_quality_preset(void);
+                       if (!env && v < 0 && rt_ios_quality_preset() == 0) v = 0;
+#endif
                        if (!env && v < 0) v = 1;
                        { extern int rt_tier; rt_tier = v; }
                        rt_tier_base = 0;   /* no map needs a restart any more (the menu note and the Verdansk refusal stay off) */
@@ -2627,6 +2771,9 @@ static __attribute__((noinline)) int rt_fn_hook_slow(Ctx *c, uint64_t off) {   /
           if (hf < 0) { const char *e = getenv("WZM_HALF_FLOAT_SHADERS"); hf = e ? atoi(e) != 0 : rt_setting_int("graphics", "half_float_shaders", 1) != 0;
                         if (!hf) hook_line("gfx", "half-float shaders off: the game uses its _nofp16 shader set"); }
           if (!hf) *(uint8_t *)HP(rt_img_base + 0x6976008) = 1; }
+#ifdef __APPLE__
+        if (ios_shader_variant(c)) return 1;
+#endif
         static int said = 0; if (said++ < 4) { snprintf(b, sizeof b, "shader variant choice for table %d ([dvars] overrides applied first)", (int)c->x[0]); hook_line("gfx", b); }
         break;
     }
@@ -2720,6 +2867,9 @@ static __attribute__((noinline)) int rt_fn_hook_slow(Ctx *c, uint64_t off) {   /
     }
     case 0x15a1534: {   /* CDNi install state machine step(out, int state): log transitions */
         static int last = -2, n = 0; int st = (int)c->x[1];
+#ifdef WZM_IOS
+        if (st != last) __atomic_store_n(&ios_content_stage,st,__ATOMIC_RELAXED);
+#endif
         if (st == 6) {   /* [mfrace] RequestManifest: note the request counter before this step bumps it */
             __atomic_store_n(&mf_cnt6, *(volatile uint32_t *)HP(rt_img_base + 0x6c18dc8 + 0x79c), __ATOMIC_RELEASE);
             __atomic_store_n(&mf_have6, 1, __ATOMIC_RELEASE);
@@ -3523,6 +3673,18 @@ static __attribute__((noinline)) int rt_fn_hook_slow(Ctx *c, uint64_t off) {   /
  * stack probe and a full register save. The case bodies are unchanged, only moved. */
 int rt_fn_hook(Ctx *c, uint64_t off) {
     switch (off) {
+#ifndef WZM_IOS
+    case 0x17151f8: return 0;
+    case 0x17171c0: case 0x1715320: return 0;
+#endif
+    case 0x4585be4:   /* Pmove acceleration, shared by prediction and the local server */
+#ifdef WZM_IOS
+        if (c->x[30] == IMG(0x4593688)) {
+            extern float rt_practice_walk_speed(uint64_t move, float wish);
+            c->v[0].f[0] = rt_practice_walk_speed(c->x[0], c->v[0].f[0]);
+        }
+#endif
+        return 0;
     case 0x1f6e05c: {   /* key -> prompt text(controller, keynum) (WZM 3.10): while keyboard + mouse are in use, a controller button
                          * becomes the key bound to it as plain text, "[Q]" (shims_window.c rt_kbm_prompt_text) */
         extern const char *rt_kbm_prompt_text(int keynum);

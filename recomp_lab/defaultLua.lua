@@ -591,8 +591,17 @@ local function find(e,id)
 end
 local trigger=find(menu,'MobileGameModeSelected')
 if not trigger then return 'waiting-map-button' end
-if lab.mapChoiceButton==trigger then return 'map-choice-ready:'..tostring(lab.selectedMap)end
+if lab.mapChoiceButton==trigger then
+ if lab.refreshMapLabels then lab.refreshMapLabels() end
+ return 'map-choice-ready:'..tostring(lab.selectedMap)
+end
 lab.mapChoiceButton=trigger
+-- The shared translator may be installed after this button, or change
+-- language while it stays alive. Keep map and mode IDs untouched.
+local function tr(value)
+ local G=rawget(_G,'ProjectWZMGfx')
+ return G and G.tr and G.tr(value) or value
+end
 -- Offline port: default to Multiplayer MEAT / Team Deathmatch. The frontend preloads the selected map's zones,
 -- and the Battle Royale preload (ingame_br + mp_mgl_escape4) left too little script-string memory for an MP match.
 lab.selectedMap=lab.selectedMap or 'mp_mgl_slaughterhouse'
@@ -629,14 +638,24 @@ local function setBots(v)
  local m=botMax();if v<1 then v=1 elseif v>m then v=m end
  lab[botKey()]=v
 end
-local function refresh()
+local lastMap,lastMode,lastCount,lastLang
+local function refreshMapLabels(force)
+ local G=rawget(_G,'ProjectWZMGfx')
+ local lang=G and G.lang and G.lang() or 'en'
+ local modeKey=isMP() and lab.mpMode or lab.squadSize
+ local n=botCount()
+ if not force and lastMap==lab.selectedMap and lastMode==modeKey and lastCount==n and lastLang==lang then return end
  local name=lab.selectedMap
  for _,list in ipairs({brMaps,ProjectWZMMPMaps})do for _,m in ipairs(list)do if m.ref==lab.selectedMap then name=m.name end end end
  local mode=squadNames[lab.squadSize]
  if isMP()then for _,m in ipairs(ProjectWZMMPModes)do if m.ref==lab.mpMode then mode=m.name end end end
- local n=botCount()
- local title=find(trigger,'Title');if title then title:setText(name)end
- local subtitle=find(trigger,'Subtitle');if subtitle then subtitle:setText(mode..' | '..n..(n==1 and ' BOT' or ' BOTS'))end
+ local title=find(trigger,'Title');if title then title:setText(tr(name))end
+ local subtitle=find(trigger,'Subtitle');if subtitle then subtitle:setText(tr(mode)..' | '..tr(n..(n==1 and ' BOT' or ' BOTS')))end
+ lastMap,lastMode,lastCount,lastLang=lab.selectedMap,modeKey,n,lang
+end
+lab.refreshMapLabels=refreshMapLabels
+local function refresh()
+ refreshMapLabels(true)
  api(Dvar,'e3cb005036e0c0f')('#x3ef237da69bb64ef6',(ProjectWZMRealMap(lab.selectedMap)))
 end
 local open
@@ -648,7 +667,7 @@ open=function(tab)
  local function close()lab.mapOverlay=nil;overlay:RemoveFromParent()end
  local function text(parent,value,x,y,w,h,size)
   local e=LUI.UIText.new();e:SetAnchorsAndPosition(0.5,0.5,0.5,0.5,x*_1080p,(x+w)*_1080p,y*_1080p,(y+h)*_1080p)
-  e:SetFont(FONTS.GetFont(FONTS.PrimaryBold.File));e:SetFontSize(size*_1080p);e:SetAlignment(LUI.Alignment.Center);e:setText(value);parent:addElement(e)
+  e:SetFont(FONTS.GetFont(FONTS.PrimaryBold.File));e:SetFontSize(size*_1080p);e:SetAlignment(LUI.Alignment.Center);e:setText(tr(value));parent:addElement(e)
  end
  local function button(id,value,x,y,w,h,selected,action,size)
   local e=LUI.UIButton.new();e.id=id;e:SetAnchorsAndPosition(0.5,0.5,0.5,0.5,x*_1080p,(x+w)*_1080p,y*_1080p,(y+h)*_1080p)
@@ -666,13 +685,21 @@ open=function(tab)
   if G and G.lanOpen then close();G.lanFrom(lab,ProjectWZMMPMaps,ProjectWZMMPModes);G.lanOpen(menu) end
  end)
  local maps=mp and ProjectWZMMPMaps or brMaps
+ -- Leave space for all 13 modes above the difficulty and bot controls, even
+ -- when both optional maps are installed. Coordinates are in 1080p units.
+ local cols=#maps>4 and 3 or 2
  for i,m in ipairs(maps)do
-  local entry=m;local x=-620+((i-1)%2)*640;local y=-270+math.floor((i-1)/2)*95
-  button('LocalMap_'..entry.ref,entry.name,x,y,600,75,lab.selectedMap==entry.ref,function()lab.selectedMap=entry.ref;refresh();close();open(mp and 'mp' or 'br')end)
+  local entry=m;local x=-(cols*620-20)/2+((i-1)%cols)*620;local y=-280+math.floor((i-1)/cols)*85
+  local gfx=rawget(_G,'ProjectWZMGfx')
+  if entry.ref=='mp_mgl_verdansk' and gfx and gfx.ios then
+   text(overlay,'VERDANSK (UNAVAILABLE)',x,y,600,70,24)
+  else
+   button('LocalMap_'..entry.ref,entry.name,x,y,600,70,lab.selectedMap==entry.ref,function()lab.selectedMap=entry.ref;refresh();close();open(mp and 'mp' or 'br')end)
+  end
  end
  if mp then
   for i,m in ipairs(ProjectWZMMPModes)do local mode=m
-   button('LocalMode_'..mode.ref,mode.name,-930+((i-1)%3)*620,-55+math.floor((i-1)/3)*85,600,70,lab.mpMode==mode.ref,function()lab.mpMode=mode.ref;refresh();close();open('mp')end,25)
+   button('LocalMode_'..mode.ref,mode.name,-930+((i-1)%4)*470,-101+math.floor((i-1)/4)*58,450,50,lab.mpMode==mode.ref,function()lab.mpMode=mode.ref;refresh();close();open('mp')end,25)
   end
  else
   text(overlay,'SQUAD SIZE',-500,-65,1000,40,25)

@@ -33,8 +33,23 @@ void rt_overlay_enable(int on) { __atomic_store_n(&ios_ov_on, on ? 1 : 0, __ATOM
 int rt_overlay_enabled(void) { return ios_ov_init(); }
 
 /* Called directly from WZMGameView touchesBegan/Moved/Ended/Cancelled on UIKit main thread */
-void rt_ios_push_touch(int action, int finger, float x, float y) {
-    tq_touch(action, finger, x, y, 0);
+unsigned rt_ios_touch_counts[IOS_TOUCH_COUNTERS];
+void rt_ios_push_touch(RtInputEv *e, double sample_age) {
+    if (e->action==0) rt_ios_count_touch(IOS_TOUCH_BEGAN);
+    if (e->action==2) rt_ios_count_touch(IOS_TOUCH_MOVE);
+    if (!__atomic_load_n(&tq_init, __ATOMIC_ACQUIRE)) return;
+    e->from_uikit = 1;
+    e->due_ms = e->t_ms = now_ms_();
+    /* UIKit timestamps use system uptime. Retain the sample age without
+     * assuming that system uptime and CLOCK_MONOTONIC have the same epoch. */
+    if (sample_age > 0 && sample_age < 60) e->t_ms -= (int64_t)(sample_age * 1000.0);
+    if (e->moved) {
+        for (int i = 0; i < RT_MAX_PTR; ++i)
+            if (e->moved & (1u << i)) fs_map(&e->move_x[i], &e->move_y[i]);
+    } else {
+        fs_map(&e->x, &e->y);
+    }
+    tq_add(e);
 }
 
 /* Called when WZMGameView drawable size changes (orientation / fold / unfold on iPhone Duo) */

@@ -12,6 +12,9 @@
 #include "linux_compat.h"   /* the few Win32 calls used outside the _WIN32 blocks (native Linux build) */
 #endif
 #include "wzmnet.h"
+#ifdef WZM_IOS
+#include "ios_loading.h"
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -594,6 +597,15 @@ static void log_open(const char *what, const char *p, int r, int gflags) {
     int e = errno;
     if (r >= 0 && is_ff(p)) fprintf(stderr, "[ff] %s %s -> fd %d\n", what, p, r);
     if (r < 0 && neg_hit && !want_log()) { errno = e; return; }       /* already logged when first missed */
+#ifdef WZM_IOS
+    /* Optional zone variants and legacy shard names are probed thousands
+     * of times. Keep aggregate counters and all actual I/O errors. */
+    if (r < 0 && e == ENOENT && p && !want_log() &&
+        (strstr(p, "/files/zone/") || strstr(p, "/files/shard_cache/"))) {
+        static unsigned misses;
+        if (__atomic_add_fetch(&misses, 1, __ATOMIC_RELAXED) > 24) { errno = e; return; }
+    }
+#endif
     if (want_log() || (r < 0 && p && p[0] == '/')) {
         if (r < 0 && e != ENOENT) fprintf(stderr, "[io] %s %s -> %d (error %d, flags %#o)\n", what, p ? p : "(null)", r, e, gflags);
         else fprintf(stderr, "[io] %s %s -> %d%s\n", what, p ? p : "(null)", r, r < 0 ? " (not found)" : "");
@@ -617,7 +629,14 @@ static int64_t io_now_us(void) { struct timespec t; clock_gettime(CLOCK_MONOTONI
  * Each boot records the shards it opens until the main menu (boot_prefetch.txt next to wzm.exe); the next start opens
  * that list on [perf] prefetch_threads threads (default 16, 0 = off) in the background, so the files are already
  * checked when the game asks for them. Without a list (first start) the whole shard_cache folder is warmed. */
-static volatile int pf_rec_on = 1; static pthread_mutex_t pf_mu = PTHREAD_MUTEX_INITIALIZER;
+/* iOS has no prefetch thread. Don't build and synchronously dump a
+ * 10,000-path Windows boot list each time we first reach the lobby. */
+#ifdef WZM_IOS
+static volatile int pf_rec_on = 0;
+#else
+static volatile int pf_rec_on = 1;
+#endif
+static pthread_mutex_t pf_mu = PTHREAD_MUTEX_INITIALIZER;
 static char **pf_rec; static int pf_n, pf_cap; static uint64_t *pf_set; static int pf_setcap;
 static void pf_record(const char *gpath) {
     if (!pf_rec_on) return;
@@ -1373,6 +1392,82 @@ const char *rt_describe_addr(uint64_t a) {
     pthread_mutex_unlock(&io_mu);
     return out;
 }
+#ifdef WZM_IOS
+/* iOS processes without com.apple.developer.kernel.extended-virtual-addressing cannot reserve
+ * the engine's 63.64 GiB (0xfe9204000) single contiguous PROT_NONE bump pool in one mmap().
+ * Every allocation out of that pool bumps monotonically upwards from offset 0 (~3-4.5 GB used),
+ * and the wrapper immediately munmap()s the tail alignment slack at base + req_len - 0x4000.
+ * Track any shrunk PROT_NONE reservation so tail-trim munmap()s are safely ignored. */
+typedef struct { uint64_t base, real_len, req_len; } ShrunkMap;
+static ShrunkMap shrunk_maps[16];
+static int nshrunk_maps = 0;
+
+uint64_t rt_ios_shrunk_pool_size(void) {
+    uint64_t out = 0;
+    pthread_mutex_lock(&io_mu);
+    for (int i = 0; i < nshrunk_maps; i++) {
+        if (shrunk_maps[i].req_len >= (16ULL << 30)) {
+            out = shrunk_maps[i].real_len;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&io_mu);
+    return out;
+}
+
+static void *ios_reserve_shrunk(uint64_t req_len, uint64_t *out_len) {
+    /* Leave space for Metal's AGX code heap and the transient pipeline-cache
+     * copy. With only 1 GiB spare a cold compile overlapped map uploads and
+     * AGX aborted while creating its next IOGPUResource. */
+    static const uint64_t cands[] = {
+        16ULL << 30, 12ULL << 30, 8ULL << 30, 6ULL << 30,
+        5632ULL << 20, 5376ULL << 20, 5ULL << 30, 4992ULL << 20,
+        4864ULL << 20, 4608ULL << 20, 4ULL << 30, 3584ULL << 20,
+        3ULL << 30, 2560ULL << 20, 2ULL << 30, 1536ULL << 20, 1ULL << 30
+    };
+    const uint64_t headroom = 1280ULL << 20;
+    for (size_t i = 0; i < sizeof(cands) / sizeof(cands[0]); i++) {
+        uint64_t sz = cands[i];
+        if (sz >= req_len || (req_len >= (16ull << 30) && sz < (4ull << 30))) continue;
+        void *m = mmap(NULL, (size_t)sz, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (m == MAP_FAILED) continue;
+        void *probe = mmap(NULL, (size_t)headroom, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (probe != MAP_FAILED) {
+            munmap(probe, (size_t)headroom);
+            *out_len = sz;
+            return m;
+        }
+        munmap(m, (size_t)sz);
+    }
+    /* Secondary tier: 768 MB headroom if device has smaller total VA space. */
+    const uint64_t headroom2 = 768ULL << 20;
+    for (size_t i = 0; i < sizeof(cands) / sizeof(cands[0]); i++) {
+        uint64_t sz = cands[i];
+        if (sz >= req_len || (req_len >= (16ull << 30) && sz < (4ull << 30))) continue;
+        void *m = mmap(NULL, (size_t)sz, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (m == MAP_FAILED) continue;
+        void *probe = mmap(NULL, (size_t)headroom2, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (probe != MAP_FAILED) {
+            munmap(probe, (size_t)headroom2);
+            *out_len = sz;
+            return m;
+        }
+        munmap(m, (size_t)sz);
+    }
+    /* Last resort: accept largest chunk even with smaller 256 MB headroom. */
+    for (size_t i = 0; i < sizeof(cands) / sizeof(cands[0]); i++) {
+        uint64_t sz = cands[i];
+        if (sz >= req_len || (req_len >= (16ull << 30) && sz < (4ull << 30))) continue;
+        void *m = mmap(NULL, (size_t)sz, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (m != MAP_FAILED) {
+            *out_len = sz;
+            return m;
+        }
+    }
+    return MAP_FAILED;
+}
+#endif
+
 static uint64_t do_mmap(uint64_t addr, uint64_t len, int prot, int flags, int64_t fd, int64_t off) {
     if (!len) { errno = EINVAL; return ~0ull; }
     uint64_t plen = (len + 4095) & ~4095ull;
@@ -1439,6 +1534,22 @@ static uint64_t do_mmap(uint64_t addr, uint64_t len, int prot, int flags, int64_
         uint64_t hlen = (plen + 16383ull) & ~16383ull;
         void *m = mmap(NULL, hlen, prot == G_PROT_NONE ? PROT_NONE : PROT_READ | PROT_WRITE,
                        MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+#ifdef WZM_IOS
+        if (m == MAP_FAILED && prot == G_PROT_NONE && anon && hlen > (512ull << 20)) {
+            uint64_t rlen = 0;
+            m = ios_reserve_shrunk(hlen, &rlen);
+            if (m != MAP_FAILED) {
+                pthread_mutex_lock(&io_mu);
+                if (nshrunk_maps < (int)(sizeof(shrunk_maps) / sizeof(shrunk_maps[0]))) {
+                    shrunk_maps[nshrunk_maps++] = (ShrunkMap){ (uint64_t)(uintptr_t)m, rlen, hlen };
+                }
+                pthread_mutex_unlock(&io_mu);
+                fprintf(stderr, "[mm] iOS shrunk PROT_NONE mmap %#llx -> %#llx (%.2f GB) at %#llx\n",
+                        (unsigned long long)hlen, (unsigned long long)rlen,
+                        (double)rlen / (1024.0 * 1024.0 * 1024.0), (unsigned long long)(uintptr_t)m);
+            }
+        }
+#endif
         if (m == MAP_FAILED) {
             int e0 = errno;
             fprintf(stderr, "[mm] FAIL mmap(NULL, %#llx, prot %d, flags %#x) errno=%d\n",
@@ -1500,6 +1611,26 @@ void imp_munmap(Ctx *c) {
     }
     RET(0);
 #elif defined(__APPLE__)
+#ifdef WZM_IOS
+    {
+        int skip_unmap = 0;
+        pthread_mutex_lock(&io_mu);
+        for (int i = 0; i < nshrunk_maps; i++) {
+            ShrunkMap *sm = &shrunk_maps[i];
+            if (a >= sm->base + sm->real_len && a + len <= sm->base + sm->req_len) {
+                skip_unmap = 1; /* tail alignment slack past shrunk reservation */
+                break;
+            }
+            if (a >= sm->base && a < sm->base + sm->real_len && a + len > sm->base + sm->real_len &&
+                a + len <= sm->base + sm->req_len) {
+                len = sm->base + sm->real_len - a;
+                break;
+            }
+        }
+        pthread_mutex_unlock(&io_mu);
+        if (skip_unmap) { RET(0); return; }
+    }
+#endif
     if ((a & 16383) == 0 && (len & 16383) == 0) {
         int r = munmap((void *)(uintptr_t)a, (size_t)len);
         if (r < 0) errno = rt_lx_errno(errno);
@@ -1542,12 +1673,32 @@ void imp_mprotect(Ctx *c) {
         int r = mprotect((void *)(uintptr_t)h_lo, (size_t)(h_hi - h_lo), PROT_READ | PROT_WRITE);
         if (r < 0) {
             int e0 = errno;
-            /* On some iOS kernels, mprotect(RW) over a PROT_NONE reservation fails; remap RW in-place. */
-            void *m = mmap((void *)(uintptr_t)h_lo, (size_t)(h_hi - h_lo), PROT_READ | PROT_WRITE,
-                           MAP_FIXED | MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-            if (m != MAP_FAILED) {
+            /* On some iOS kernels, mprotect(RW) over a PROT_NONE reservation fails; retry per 16 KB page so we
+             * never zero an adjacent live sub-page in a mixed range. */
+            int ok = 1;
+            for (uint64_t pg = h_lo; pg < h_hi; pg += 16384ull) {
+                if (mprotect((void *)(uintptr_t)pg, 16384, PROT_READ | PROT_WRITE) == 0) continue;
+                if (mmap((void *)(uintptr_t)pg, 16384, PROT_READ | PROT_WRITE,
+                         MAP_FIXED | MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) == MAP_FAILED) {
+                    ok = 0;
+                    break;
+                }
+            }
+            if (ok) {
                 r = 0;
             } else {
+#ifdef WZM_IOS
+                pthread_mutex_lock(&io_mu);
+                for (int i = 0; i < nshrunk_maps; i++) {
+                    ShrunkMap *sm = &shrunk_maps[i];
+                    if (h_lo >= sm->base + sm->real_len && h_lo < sm->base + sm->req_len) {
+                        fprintf(stderr, "[mm] iOS mprotect exceeded shrunk pool: off=%#llx > real=%#llx\n",
+                                (unsigned long long)(h_lo - sm->base), (unsigned long long)sm->real_len);
+                        break;
+                    }
+                }
+                pthread_mutex_unlock(&io_mu);
+#endif
                 fprintf(stderr, "[mm] FAIL mprotect(%#llx, %#llx, prot %d) errno=%d (mmap fallback errno=%d)\n",
                         (unsigned long long)h_lo, (unsigned long long)(h_hi - h_lo), prot, e0, errno);
                 errno = rt_lx_errno(e0);
@@ -1736,6 +1887,10 @@ void rt_prepare_procfs(void) {
       }
 #endif
       if (tot < 4000) tot = 4000;
+#ifdef WZM_IOS
+      /* The low-memory profile uses a 3 GB budget unless explicitly tuned. */
+      if (!by_hand && rt_ios_low_memory()) tot = 3000;
+#endif
       if (tot > 32000) tot = 32000;
       const char *e = getenv("WZM_MEMAVAIL_MB"); long av = e ? atol(e) : tot - 1000; if (av < 100) av = 100; if (av > tot - 200) av = tot - 200;
       char mi[200]; snprintf(mi, sizeof mi, "MemTotal:        %ld kB\nMemFree:         %ld kB\nMemAvailable:    %ld kB\n", tot * 1000, av * 1000 - 500000, av * 1000);
@@ -1880,6 +2035,9 @@ static int cdn_file(const char *up, char *out, size_t n) {
 #endif
     return 1;
 }
+#ifdef WZM_IOS
+#include "ios_streams.h"
+#endif
 /* An outgoing request: 1 = answered from the cache (do not send), 0 = send it (and capture the reply if cacheable). */
 static int cdn_on_send(uint64_t s, const uint8_t *buf, size_t n) {
     if (cdn_cache_on() == 0 || n < 24 || n > 8000 || memcmp(buf, "GET /android/wzm_", 17)) return 0;
@@ -1889,28 +2047,37 @@ static int cdn_on_send(uint64_t s, const uint8_t *buf, size_t n) {
     if (!b || (size_t)(b - a) >= sizeof up) return 0;
     memcpy(up, a, (size_t)(b - a)); up[b - a] = 0;
     char hp[1024]; if (!cdn_file(up, hp, sizeof hp)) return 0;
-    FILE *f = fopen(hp, "rb");
-    if (f) {
-        fseek(f, 0, SEEK_END); long sz = ftell(f); fseek(f, 0, SEEK_SET);
+    /* A miss still falls back to individual cached files, then the CDN. */
+    uint8_t *packed = NULL; size_t packed_size = 0;
+#ifdef WZM_IOS
+    ios_stream_read(up, &packed, &packed_size);
+#endif
+    FILE *f = packed ? NULL : fopen(hp, "rb");
+    if (packed || f) {
+        long sz = (long)packed_size;
+        if (f) { fseek(f, 0, SEEK_END); sz = ftell(f); fseek(f, 0, SEEK_SET); }
         char hdr[256]; int hl = snprintf(hdr, sizeof hdr, "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: %ld\r\nAccept-Ranges: bytes\r\nConnection: keep-alive\r\n\r\n", sz);
         uint8_t *resp = malloc((size_t)hl + (size_t)(sz > 0 ? sz : 0));
-        int ok = resp && sz >= 0 && (sz == 0 || fread(resp + hl, 1, (size_t)sz, f) == (size_t)sz);
-        fclose(f);
+        int ok = resp && sz >= 0 && (packed || sz == 0 || fread(resp + hl, 1, (size_t)sz, f) == (size_t)sz);
+        if (f) fclose(f);
+        if (ok && packed) memcpy(resp + hl, packed, packed_size);
+        free(packed);
         if (ok) {
             memcpy(resp, hdr, (size_t)hl);
             pthread_mutex_lock(&cdn_st_mu);
             CdnSt *t = cdn_find(s, 1);
             if (t) {
                 size_t left = t->q ? t->qlen - t->qoff : 0;
-                uint8_t *nq = malloc(left + (size_t)hl + (size_t)sz);
-                if (nq) { if (left) memcpy(nq, t->q + t->qoff, left); memcpy(nq + left, resp, (size_t)hl + (size_t)sz);
+                uint8_t *nq = left ? malloc(left + (size_t)hl + (size_t)sz) : resp;
+                if (nq) { if (left) { memcpy(nq, t->q + t->qoff, left); memcpy(nq + left, resp, (size_t)hl + (size_t)sz); }
+                          else resp = NULL; /* first response transfers ownership to the socket */
                           free(t->q); t->q = nq; t->qlen = left + (size_t)hl + (size_t)sz; t->qoff = 0; t->cap = 0; }
                 else t = NULL;
             }
             pthread_mutex_unlock(&cdn_st_mu);
             free(resp);
             if (t) { __atomic_add_fetch(&cdn_hits, 1, __ATOMIC_RELAXED); __atomic_add_fetch(&cdn_hit_bytes, sz, __ATOMIC_RELAXED);
-                     if (cdn_hits <= 3) fprintf(stderr, "[cdncache] served %s from disk (%ld bytes)\n", up, sz); cdn_stats(); rt_io_signal(); return 1; }
+                     if (cdn_hits <= 3) fprintf(stderr, "[cdncache] served %s from %s (%ld bytes)\n", up, packed_size ? "pack" : "disk", sz); cdn_stats(); rt_io_signal(); return 1; }
         } else free(resp);
     }
     __atomic_add_fetch(&cdn_misses, 1, __ATOMIC_RELAXED);
@@ -2328,7 +2495,19 @@ static int cdn_srv_answer(hsock_t k, char *req) {   /* 0 = close the connection 
     char fn[1400]; FILE *f = NULL; const AggPack *ap = NULL; long long qos = 0;
     if (safe) { if (strcmp(host, CDN_HOST)) snprintf(fn, sizeof fn, "cdn_cache/%s%s", host, path); else snprintf(fn, sizeof fn, "cdn_cache%s", path);
         struct stat st;
-        if (!strcmp(path, "/wzm")) ;   /* the game's "is the CDN there" question: the CDN has no such file, so the answer is 404 without asking it (a slow or blocked connection held the boot up here) */
+#ifdef WZM_IOS
+        const char *seed=getenv("WZM_IOS_BOOT_FILES");
+        if (strcmp(host,CDN_HOST) && strcmp(host,"prod.cdni.callofduty.com")) return 0;
+        if (seed && !strcmp(host,"prod.cdni.callofduty.com") &&
+            (!strcmp(path,"/wzm/ff/19854920/android/hwc_override.ff") ||
+             !strcmp(path,"/wzm/shard_cdn/android/_manifest/environment.config") ||
+             !strcmp(path,"/wzm/shard_cdn/android/_manifest/cdni_manifest_23701125.manifest.bb867be4"))) {
+            char bundled[1536];
+            int n=snprintf(bundled,sizeof bundled,"%s%s",seed,path);
+            if (n>0 && (size_t)n<sizeof bundled) f=fopen(bundled,"rb");
+        }
+#endif
+        if (f || !strcmp(path, "/wzm")) ;   /* CDN reachability check, answered locally */
         else if (!stat(fn, &st) && (st.st_mode & S_IFMT) == S_IFREG && (cdn_file_ok(path, fn) || remove(fn) != 0)) f = fopen(fn, "rb");
         else if ((ap = agg_find(path)) != NULL || (qos = cdn_qos_size(path)) != 0) ;   /* [cdnagg] made here, see below */
         else if (agg_shard_file(path, fn)) f = fopen(fn, "rb");

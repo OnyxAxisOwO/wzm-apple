@@ -37,6 +37,7 @@ def main():
     ap.add_argument('--ios-sdk', default=os.environ.get('WZM_IOS_SDK', ''), help='path to iPhoneOS*.sdk (for --target ios)')
     ap.add_argument('--ios-moltenvk', default=os.environ.get('WZM_IOS_MOLTENVK', ''), help='path to static ios-arm64 libMoltenVK.a (for --target ios)')
     ap.add_argument('--ios-min', default=os.environ.get('WZM_IOS_MIN', '16.0'), help='minimum iOS deployment version (default 16.0)')
+    ap.add_argument('--ios-cpu', default='apple-a9', help='iOS code generation baseline (default apple-a9); use apple-m1 only for local tests on newer devices')
     ap.add_argument('--reuse-macos-gen-objs', default='', help='optional macOS arm64 obj/ dir to re-stamp pure generated rec_*.o for iOS via vtool')
     a = ap.parse_args()
     rel_flags = ['-DWZM_RELEASE'] if a.release else []
@@ -215,19 +216,25 @@ def main():
     run([sys.executable, os.path.join(HERE, 'tools', 'gen_lab_lua.py')])   # embedded Lua (recomp_lab/*.lua -> runtime/*_lua.h)
     rt = [os.path.join(HERE, 'runtime', f) for f in ('rt.c', 'shims_libc.c', 'shims_core.c', 'shims_pthread.c', 'shims_libm_str.c', 'shims_sys.c', 'shims_proc.c', 'shims_io.c', 'shims_android.c', 'shims_audio.c', 'shims_misc.c', 'shims_vulkan.c', 'shims_window.c', 'inflate.c', 'jni.c', 'jni_table.c', 'lab_offline.c', 'wzmnet.c', 'sl_pool.c', 'console.c', 'settings.c', 'gfx_settings.c', 'astc_decode.cpp', 'bc7_encode.c', 'oldmap_tool.c', 'fsr4.c', os.path.join('fsr', 'fsr_cpu.c'))]
     if ios: rt.append(os.path.join(HERE, 'runtime', 'ios_shell.m'))
+    rt += sorted(glob.glob(os.path.join(HERE, 'runtime', 'astc', 'astcenc_*.cpp')))   # Arm ASTC codec, decompress-only
     # switching between development and release builds: the runtime objects are compiled again (generated code is not affected)
     mode_file = os.path.join(a.out, 'build_mode.txt'); mode = ('release' if a.release else 'dev') + ('+pgogen' if pgo == 'gen' else '') + ('+iosrt' if ios else '+arm64rt' if arm64 else '+v3rt')
+    # Scheduling for M1 is fine on iOS, but enabling its instruction set
+    # emitted UDOT in the database loader on an A12 phone.
+    apple_arch = (['-mcpu=' + a.ios_cpu, '-mtune=apple-m1'] if ios
+                  else ['-mcpu=apple-m1'] if darwin else [])
+    if ios:
+        mode += f'|{os.path.realpath(ios_sdk)}|{a.ios_min}|{a.ios_cpu}'
     if (open(mode_file).read().strip() if os.path.exists(mode_file) else 'dev') != mode:
         for f in rt:
             o = os.path.join(objdir, os.path.basename(f) + '.o')
             if os.path.exists(o): os.remove(o)
         print('build mode changed to %s: runtime objects are rebuilt' % mode, flush=True)
-    rt += sorted(glob.glob(os.path.join(HERE, 'runtime', 'astc', 'astcenc_*.cpp')))   # Arm ASTC codec, decompress-only
     ios_target_flags = ['-target', 'arm64-apple-ios' + a.ios_min, '-isysroot', ios_sdk, '-DWZM_IOS=1'] if ios else []
     if arm64:
         cxxflags = ['-w', '-O2', '-std=c++20', '-DASTCENC_DECOMPRESS_ONLY', '-DASTCENC_SSE=0', '-DASTCENC_AVX=0',
                     '-DASTCENC_POPCNT=0', '-DASTCENC_F16C=0', '-DASTCENC_NEON=1', '-DASTCENC_SVE=0',
-                    '-I', os.path.join(HERE, 'runtime')] + (['-mcpu=apple-m1'] if darwin else []) + ios_target_flags
+                    '-I', os.path.join(HERE, 'runtime')] + apple_arch + ios_target_flags
     else:
         # the game build already requires AVX2/FMA/BMI2 (main() checks), so the ASTC decoder uses the AVX2 paths too
         cxxflags = ['-w', '-O2', '-std=c++20', '-mavx2', '-mfma', '-mbmi', '-mbmi2', '-mpopcnt', '-mf16c', '-DASTCENC_DECOMPRESS_ONLY', '-DASTCENC_SSE=41', '-DASTCENC_AVX=2',
@@ -424,8 +431,10 @@ def main():
         return bool(e and len(e) > 4 and e[4]) and os.path.getmtime(obj) < rt_h_mtime
     # generated code is built for x86-64-v3 on x86-64 (AVX2, FMA, BMI, LZCNT) or native ARM64 on Apple Silicon / AArch64.
     # main.c checks the CPU at start on x86-64. The tag below is part of each object's record.
-    GEN_ARCH = (['-mcpu=apple-m1'] if darwin else []) if arm64 else ['-march=x86-64-v3']
+    GEN_ARCH = apple_arch if arm64 else ['-march=x86-64-v3']
     GEN_TAG = ('ios-arm64' if ios else 'arm64') if arm64 else 'v3'
+    if ios and a.ios_cpu != 'apple-m1':
+        GEN_TAG += ',' + a.ios_cpu
     if pgo != 'gen':                                   # merge the counts of instrumented runs into the profile
         game_dirs = sorted({os.path.abspath(d_) for d_ in (os.path.join(a.out, 'WZM'), os.path.join(HERE, 'output', 'WZM'),
                             os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(a.out))), 'WZM')) if os.path.isdir(d_)})
@@ -472,7 +481,7 @@ def main():
         print('ThinLTO: generated code is linked with cross-file optimisation', flush=True)
     # the hand-written runtime is built for the same CPU level as the generated code (2026-12-12; it was plain x86-64).
     # Not main.c (linked separately below): it checks the CPU at start and must still run far enough to say so.
-    RT_ARCH = (['-mcpu=apple-m1'] if darwin else []) if arm64 else ['-march=x86-64-v3']
+    RT_ARCH = apple_arch if arm64 else ['-march=x86-64-v3']
     def gen_flags(src):
         return GEN_ARCH if re.match(r'(m\d+_)?rec_', os.path.basename(src)) else rel_flags + RT_ARCH   # runtime sources: release define
     def wanted_opt(src):
@@ -786,7 +795,9 @@ def main():
         finally: mem_gate_exit()
     # Fast iOS rebuild helper: re-stamp pure generated macOS arm64 objects (rec_*, functable, imports_table) to iOS
     # by updating LC_BUILD_VERSION (platform MACOS=1 -> IOS=2, minos, sdk) in-place (same 24-byte load command size).
-    if ios and a.reuse_macos_gen_objs and os.path.isdir(a.reuse_macos_gen_objs):
+    if ios and a.reuse_macos_gen_objs and a.ios_cpu != 'apple-m1':
+        print('Skipping M1 macOS object reuse for the portable iOS target', flush=True)
+    if ios and a.ios_cpu == 'apple-m1' and a.reuse_macos_gen_objs and os.path.isdir(a.reuse_macos_gen_objs):
         import struct as _st
         def _pack_ver(v):
             parts = [int(x) for x in v.split('.')]

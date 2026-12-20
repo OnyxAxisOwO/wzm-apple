@@ -35,6 +35,19 @@ typedef struct { int used, fd, ident, events; uint64_t cb, data; } LEnt;
 typedef struct Looper { uint64_t magic; int wake; LEnt ent[64]; } Looper;
 #define LMAGIC 0x52504f4f4c4b4146ull
 static __thread Looper *cur_looper;
+#ifdef WZM_IOS
+/* Only the host pump dispatches UIKit events. A plain condition broadcast
+ * wakes all guest loopers, but without this predicate the host goes back
+ * to sleep until the original timeout. Consume each wake exactly once. */
+static int ios_input_wake;
+void rt_ios_input_wake(void) {
+    rt_io_lock();
+    ios_input_wake = 1;
+    rt_io_signal();
+    rt_io_unlock();
+}
+#endif
+enum { POLL_ONCE, POLL_ALL, POLL_HOST };
 static Looper *new_looper(void) { Looper *l = calloc(1, sizeof *l); l->magic = LMAGIC; return l; }
 Looper *rt_looper_prepare(void) { if (!cur_looper) cur_looper = new_looper(); return cur_looper; }
 void imp_ALooper_prepare(Ctx *c) { PTR(rt_looper_prepare()); }
@@ -64,8 +77,8 @@ void imp_ALooper_removeFd(Ctx *c) {
     rt_io_unlock();
     RET(r);
 }
-/* one poll step; returns ident / ALOOPER_POLL_* . `all` = pollAll (keep going after callbacks). */
-static int looper_poll(Ctx *c, Looper *l, int timeout, uint64_t outFd, uint64_t outEv, uint64_t outData, int all) {
+/* pollAll and the host pump keep going after callbacks. */
+static int looper_poll(Ctx *c, Looper *l, int timeout, uint64_t outFd, uint64_t outEv, uint64_t outData, int mode) {
     struct timespec t0; clock_gettime(CLOCK_MONOTONIC, &t0);
     int ran_cb = 0;
     rt_io_lock();
@@ -91,7 +104,7 @@ static int looper_poll(Ctx *c, Looper *l, int timeout, uint64_t outFd, uint64_t 
                 rt_io_lock();
                 if (r == 0) for (int i = 0; i < 64; i++) if (l->ent[i].used && l->ent[i].fd == e.fd && l->ent[i].cb == e.cb) l->ent[i].used = 0;
                 ran_cb = 1;
-                if (!all) { rt_io_unlock(); return ALOOPER_POLL_CALLBACK; }
+                if (mode == POLL_ONCE) { rt_io_unlock(); return ALOOPER_POLL_CALLBACK; }
                 continue;
             }
             rt_io_unlock();
@@ -100,6 +113,13 @@ static int looper_poll(Ctx *c, Looper *l, int timeout, uint64_t outFd, uint64_t 
             if (outData) st64(outData, e.data);
             return e.ident;
         }
+#ifdef WZM_IOS
+        if (mode == POLL_HOST && ios_input_wake) {
+            ios_input_wake = 0;
+            rt_io_unlock();
+            return ALOOPER_POLL_WAKE;
+        }
+#endif
         if (ran_cb && timeout == 0) { rt_io_unlock(); return ALOOPER_POLL_CALLBACK; }
         int left = -1;
         if (timeout >= 0) {
@@ -113,16 +133,16 @@ static int looper_poll(Ctx *c, Looper *l, int timeout, uint64_t outFd, uint64_t 
 }
 void imp_ALooper_pollOnce(Ctx *c) {
     if (!cur_looper) { RET(ALOOPER_POLL_ERROR); return; }
-    RET(looper_poll(c, cur_looper, (int)A(0), A(1), A(2), A(3), 0));
+    RET(looper_poll(c, cur_looper, (int)A(0), A(1), A(2), A(3), POLL_ONCE));
 }
 void imp_ALooper_pollAll(Ctx *c) {
     if (!cur_looper) { RET(ALOOPER_POLL_ERROR); return; }
-    RET(looper_poll(c, cur_looper, (int)A(0), A(1), A(2), A(3), 1));
+    RET(looper_poll(c, cur_looper, (int)A(0), A(1), A(2), A(3), POLL_ALL));
 }
 /* host side: the emulated Java main thread pumps its looper (callbacks only) */
 int rt_looper_pump(Ctx *c, int timeout_ms) {
     if (!cur_looper) return ALOOPER_POLL_ERROR;
-    return looper_poll(c, cur_looper, timeout_ms, 0, 0, 0, 1);
+    return looper_poll(c, cur_looper, timeout_ms, 0, 0, 0, POLL_HOST);
 }
 
 /* =====================================================================================

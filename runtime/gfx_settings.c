@@ -11,6 +11,10 @@
  *   overlay        [overlay] enabled 0 | 1                                            live
  * Values the menu shows come from rt_gfx_cfg_lua(). */
 #include "rt.h"
+#ifdef WZM_IOS
+#include "ios_loading.h"
+#include <sys/sysctl.h>
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -41,9 +45,7 @@ extern void rt_mem_numbers(double *priv_mb, double *ws_mb);
 typedef struct { const char *key, *sec, *ini; int kind; double lo, hi; const char *words, *def; int clear; } GfxKey;
 static const GfxKey KEYS[] = {
     /* display */
-#ifdef WZM_IOS
-    { "render_scale",  "graphics", "render_scale",  0, 0, 100, NULL, "75", 0 },
-#elif defined(__APPLE__)
+#ifdef __APPLE__
     { "render_scale",  "graphics", "render_scale",  0, 0, 100, NULL, "100", 0 },
 #else
     { "render_scale",  "graphics", "render_scale",  0, 0, 100, NULL, "0", 0 },
@@ -53,7 +55,11 @@ static const GfxKey KEYS[] = {
     { "fps_limit",     "graphics", "fps_limit",     0, 0, 1000, NULL, "0", 0 },
     { "frame_gen",     "graphics", "frame_gen",     0, 0, 1, NULL, "0", 0 },   /* frame generation: Android wzm_android.js [framegen]; PC shims_vulkan.c [pcfg] (AMD FSR frame generation) */
     { "asr_quality",   "graphics", "asr_quality",   0, 1, 2, NULL, "1", 0 },   /* Android only: ARM ASR shader quality (3 = PERFORMANCE dropped: stripes on Mali, +2 fps) (wzm_android.js [asr]) */
+#if defined(__APPLE__) && !defined(WZM_IOS)
+    { "vsync",         "graphics", "vsync",         0, 0, 1, NULL, "0", 0 },
+#else
     { "vsync",         "graphics", "vsync",         0, 0, 1, NULL, "1", 0 },
+#endif
     { "frame_pacing",  "graphics", "frame_pacing",  0, 0, 1, NULL, "0", 0 },
     { "overlay",       "overlay",  "enabled",       0, 0, 1, NULL, "1", 0 },
     { "skip_game_graphics", "game", "skip_game_graphics", 0, 0, 1, NULL, "1", 0 },   /* Graphics in the game's settings opens ADVANCED GRAPHICS directly */
@@ -203,11 +209,68 @@ static const GfxKey KEYS[] = {
     { "device_spec",         "game",     "device_spec",         0, -1, 2, NULL, "-1", 0 },
 };
 
+#ifdef WZM_IOS
+/* Merge requests until the next game tick. UIKit only publishes a small
+ * command word and never has to wait on the settings file or the renderer. */
+enum { IOS_NATIVE = 4, IOS_HAS_QUALITY = 8, IOS_RESET_PROFILE = 16,
+       IOS_FPS_SHIFT = 8, IOS_FPS_MASK = 255 << IOS_FPS_SHIFT,
+       IOS_OVERLAY_SHIFT = 16, IOS_OVERLAY_MASK = 3 << IOS_OVERLAY_SHIFT };
+static int ios_quality_active = -1, ios_quality_request;
+static unsigned ios_quality_revision;
+
+static int ios_active_quality(void) {
+    int value = __atomic_load_n(&ios_quality_active, __ATOMIC_ACQUIRE);
+    if (value >= 0) return value;
+    int preset = rt_setting_int("graphics", "ios_quality", -1);
+    if (preset < 0 || preset > 2) {
+        uint64_t ram = 0;
+        size_t n = sizeof ram;
+        if (sysctlbyname("hw.memsize", &ram, &n, NULL, 0)) ram = 0;
+        preset = (ram >> 20) < 7000 ? 0 : 1;
+    }
+    if (rt_setting_int("graphics", "ios_native", 0) == 1) preset |= IOS_NATIVE;
+    __atomic_compare_exchange_n(&ios_quality_active, &value, preset, 0, __ATOMIC_RELEASE, __ATOMIC_RELAXED);
+    return __atomic_load_n(&ios_quality_active, __ATOMIC_ACQUIRE);
+}
+static int ios_selected_quality(void) {
+    int value = __atomic_load_n(&ios_quality_request, __ATOMIC_ACQUIRE);
+    return value & IOS_HAS_QUALITY ? value & 7 : ios_active_quality();
+}
+int rt_ios_quality_preset(void) { return ios_selected_quality() & 3; }
+int rt_ios_native_resolution(void) { return !!(ios_selected_quality() & IOS_NATIVE); }
+void rt_ios_request_quality(int preset, int native) {
+    if (preset < 0 || preset > 2) return;
+    int choice = preset | (native ? IOS_NATIVE : 0);
+    int prev = __atomic_load_n(&ios_quality_request, __ATOMIC_RELAXED), next;
+    do {
+        int before = prev & IOS_HAS_QUALITY ? prev & 7 : __atomic_load_n(&ios_quality_active, __ATOMIC_ACQUIRE);
+        next = (prev & ~7) | IOS_HAS_QUALITY | choice;
+        /* A preset supersedes an earlier FPS choice. Just toggling the
+         * native-resolution switch does not reset the user's frame rate. */
+        if ((before ^ choice) != IOS_NATIVE) next = (next & ~IOS_FPS_MASK) | IOS_RESET_PROFILE;
+    } while (!__atomic_compare_exchange_n(&ios_quality_request, &prev, next, 0, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+}
+void rt_ios_request_frame_options(int fps, int overlay) {
+    int prev = __atomic_load_n(&ios_quality_request, __ATOMIC_RELAXED), next;
+    do {
+        next = prev;
+        if (fps == 30 || fps == 60 || fps == 90 || fps == 120)
+            next = (next & ~IOS_FPS_MASK) | (fps << IOS_FPS_SHIFT);
+        if (overlay == 0 || overlay == 1)
+            next = (next & ~IOS_OVERLAY_MASK) | ((overlay + 1) << IOS_OVERLAY_SHIFT);
+    } while (!__atomic_compare_exchange_n(&ios_quality_request, &prev, next, 0, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+}
+#endif
+
 /* ---- render scale: [graphics] render_scale, WZM_RENDER_SCALE wins. 0 = the game's own resolution preset.
  * On macOS, default to 100% (native window/drawable resolution) when neither WZM_RENDER_SCALE nor
  * [graphics] render_scale is explicitly set; explicit 0 still restores the game's mobile preset. ---- */
 int rt_gfx_render_scale(void) {
-#ifdef __APPLE__
+#ifdef WZM_IOS
+    int active = ios_active_quality();
+    if (active & IOS_NATIVE) return 100;
+    const int def = active == 0 ? 70 : 100;
+#elif defined(__APPLE__)
     const int def = 100;
 #else
     const int def = 0;
@@ -240,12 +303,17 @@ static void request_resize(void) {
  * (0x1444a90 -> 0x18844f8: wait 1e6/fps us per frame), 0x1444a9c (ms per frame), the present pacing (0x2e153e0).
  * Hooking 0x209f6f0's entry for that one caller lets the engine itself carry our value: we replace the stored int and
  * w19. 0 = keep the game's value; "unlimited" is 1000.
+ * On iOS, auto follows the display up to 120 Hz. A lower explicit limit stays in effect.
  * On macOS, unset or "auto" tracks the display refresh rate (rt_window_refresh_hz(), clamped [60, 240], fallback 120);
  * explicit "0" still restores the game's 30/60 cap; vsync=0 + >=300 fps is safely capped to prevent starving WindowServer. */
 static int gfx_effective_vsync(void) {
     const char *ve = getenv("WZM_VSYNC");
     if (ve && *ve) return atoi(ve) != 0 ? 1 : 0;
+#if defined(__APPLE__) && !defined(WZM_IOS)
+    return rt_setting_int("graphics", "vsync", 0) != 0 ? 1 : 0;
+#else
     return rt_setting_int("graphics", "vsync", 1) != 0 ? 1 : 0;
+#endif
 }
 #ifdef __APPLE__
 extern int rt_window_refresh_hz(void);
@@ -274,22 +342,41 @@ int rt_gfx_fps_limit(void) {
         return cur;
     }
     const char *e = getenv("WZM_FPS_LIMIT");
-    const char *src = (e && *e) ? e : rt_setting("graphics", "fps_limit", NULL);
+    const char *ini = rt_setting("graphics", "fps_limit", NULL);
+    /* Explicit numeric WZM_FPS_LIMIT always wins; "auto" (used by launcher scripts as a
+     * soft default) yields to an explicit saved [graphics] fps_limit so F10 changes stick. */
+    const char *src;
+    if (e && *e) {
+        src = (is_auto_str(e) && ini && *ini && !is_auto_str(ini)) ? ini : e;
+    } else {
+        src = ini;
+    }
+#ifdef WZM_IOS
+    /* UIKit reports the panel maximum. The frame-rate range and the actual
+     * refresh rate can change without a settings update or a new swapchain. */
+    int panel_cap = hz > 0 ? (hz < 120 ? hz : 120) : 60;
+#endif
     int v;
     if (!src || !*src || is_auto_str(src)) {
+#ifdef WZM_IOS
+        v = (ios_active_quality() & 3) == 0 ? 30 : panel_cap;
+#else
         v = hz > 0 ? hz : 120;
         if (v < 60) v = 60;
         if (v > 240) v = 240;
+#endif
     } else {
         v = atoi(src);
         if (v < 0) v = 0;
         if (v > 1000) v = 1000;
         if (v && v < 20) v = 20;
     }
+#ifdef WZM_IOS
+    /* Do not rewrite the saved preference when using a slower display. */
+    if (v > panel_cap) v = panel_cap;
+#else
     if (gfx_effective_vsync() == 0 && v >= 300) {
-        int cap = hz > 0 ? hz : 240;
-        if (cap < 60) cap = 60;
-        if (cap > 240) cap = 240;
+        int cap = 240;
         static int last_orig = -1, last_cap = -1;
         if (v != last_orig || cap != last_cap) {
             fprintf(stderr, "[gfx] macOS safety cap: vsync=0 with fps_limit=%d clamped to %d fps (avoids WindowServer starvation)\n", v, cap);
@@ -298,6 +385,7 @@ int rt_gfx_fps_limit(void) {
         }
         v = cap;
     }
+#endif
     __atomic_store_n(&fps_cached, v, __ATOMIC_RELAXED);
     __atomic_store_n(&fps_key, key, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&fps_mu);
@@ -319,6 +407,10 @@ int rt_gfx_fps_limit(void) {
 int rt_gfx_fps_hook(Ctx *c) {   /* entry of 0x209f6f0 */
     if (c->x[30] != IMG(0x1449cec)) return 0;
     int v = rt_gfx_fps_limit();
+#ifdef WZM_IOS
+    /* Do not spend 120 presents/s on the empty map loading screen. */
+    if (rt_ios_scene() == IOS_LOADING_MAP && v > 30) v = 30;
+#endif
     static int last_game = -1, last_set = -1;
     int game = (int)(int32_t)ld32(IMG(0x567e3e4));
     if (game != last_game || v != last_set) {
@@ -328,6 +420,111 @@ int rt_gfx_fps_hook(Ctx *c) {   /* entry of 0x209f6f0 */
     if (v) { st32(IMG(0x567e3e4), (uint32_t)v); c->x[19] = (uint32_t)v; }
     return 0;   /* the function itself still runs */
 }
+
+/* The texture loader uses this guest file at startup, independently of the
+ * graphics menu's copy in the INI. */
+static void save_texture_quality(const char *value) {
+    static const char path[] = "/storage/emulated/0/Android/data/com.activision.callofduty.wzm310x/files/local-texture-quality.txt";
+    extern const char *rt_host_path(const char *, char *, size_t);
+#ifdef WZM_IOS
+    extern int rt_guest_file_create(const char *, const void *, size_t);
+    if (rt_guest_file_create(path, value, strlen(value)) > 0) return;
+#endif
+    char hp[1024];
+    rt_host_path(path, hp, sizeof hp);
+    FILE *f = fopen(hp, "rb");
+    if (!f) return;
+    int same = fgetc(f) == value[0] && fgetc(f) == EOF;
+    fclose(f);
+    if (!same && (f = fopen(hp, "wb"))) { fputs(value, f); fclose(f); }
+}
+
+#ifdef WZM_IOS
+/* Reuse the graphics menu's keys and Dvar mappings. The mobile visual-quality
+ * enum runs in reverse (5 = very low, 0 = peak). The engine's resolution
+ * and FPS controls are separate from the port's render and present limits. */
+static const struct {
+    const char *key;
+    const char *values[3];     /* ultra-low, performance, highest */
+    const char *native;        /* only these settings follow a resolution-only toggle */
+} ios_profile[] = {
+    { "render_scale",         { "70", "100", "100" }, "100" },
+    { "game_resolution_mode", { "0", "2", "2" }, "2" },
+    { "game_upscaling",       { "0", "1", "1" }, "1" },
+    { "engine_upscaler",      { "0", "0", "0" }, "0" },
+    { "upscaler_ml",          { "0", "0", "0" }, "0" },
+    { "fps_limit",            { "30", "120", "120" }, NULL },
+    { "game_fps_target",      { "0", "3", "3" }, NULL },
+    { "frame_pacing",         { "0", "0", "0" }, NULL },
+    { "game_visual_quality",  { "5", "3", "0" }, NULL },
+    { "game_shadow_quality",  { "0", "1", "2" }, NULL },
+    { "shadow_cascades",      { "0", "1", "2" }, NULL },
+    { "game_aa",              { "0", "1", "1" }, NULL },
+    { "aa_mode",              { "0", "1", "2" }, NULL },
+    { "texture_quality",      { "0", "1", "2" }, NULL },
+    { "texture_filter",       { "1", "2", "4" }, NULL },
+    { "anisotropy",           { "0", "2", "8" }, NULL },
+};
+void rt_ios_apply_quality(void) {
+    static int initialized;
+    int cmd = __atomic_exchange_n(&ios_quality_request, 0, __ATOMIC_ACQ_REL);
+    if (initialized && !cmd) return;
+    int fps = (cmd & IOS_FPS_MASK) >> IOS_FPS_SHIFT;
+    int overlay = ((cmd & IOS_OVERLAY_MASK) >> IOS_OVERLAY_SHIFT) - 1;
+    int old = ios_active_quality();
+    int next = cmd & IOS_HAS_QUALITY ? cmd & 7 : old;
+    int preset = next & 3, native = !!(next & IOS_NATIVE);
+    int scale_before = rt_gfx_render_scale();
+    __atomic_store_n(&ios_quality_active, next, __ATOMIC_RELEASE);
+    int dirty = 0, ok = 1;
+    for (size_t i = 0; i < sizeof ios_profile / sizeof *ios_profile; i++) {
+        int selected = (cmd & IOS_RESET_PROFILE) || ((cmd & IOS_HAS_QUALITY) && ios_profile[i].native);
+        const char *value = native && ios_profile[i].native ? ios_profile[i].native : ios_profile[i].values[preset];
+        char digits[8];
+        if (fps && !strcmp(ios_profile[i].key, "fps_limit")) {
+            snprintf(digits, sizeof digits, "%d", fps);
+            value = digits; selected = 1;
+        } else if (fps && !strcmp(ios_profile[i].key, "game_fps_target")) {
+            value = fps == 30 ? "0" : "3"; selected = 1;
+        } else if (fps && !strcmp(ios_profile[i].key, "frame_pacing")) selected = 1;
+        if (initialized && !selected) continue;
+        for (size_t k = 0; k < sizeof KEYS / sizeof *KEYS; k++) {
+            if (strcmp(KEYS[k].key, ios_profile[i].key)) continue;
+            const char *prior = rt_setting(KEYS[k].sec, KEYS[k].ini, NULL);
+            /* At startup seed missing values only. Advanced settings chosen
+             * after a preset should survive restarting the app. */
+            if (prior && (!selected || !strcmp(prior, value))) break;
+            ok &= rt_setting_set(KEYS[k].sec, KEYS[k].ini, value);
+            dirty = 1;
+            break;
+        }
+    }
+    if (rt_setting_int("graphics", "ios_quality", -1) != preset ||
+        rt_setting_int("graphics", "ios_native", -1) != native) {
+        const char *names[] = { "0", "1", "2" };
+        ok &= rt_setting_set("graphics", "ios_quality", names[preset]);
+        ok &= rt_setting_set("graphics", "ios_native", names[native]);
+        dirty = 1;
+    }
+    if (overlay >= 0) {
+        ok &= rt_setting_set("overlay", "enabled", overlay ? "1" : "0");
+        if (overlay && rt_setting_int("overlay", "mode", 1) == 0)
+            ok &= rt_setting_set("overlay", "mode", "1");
+        dirty = 1;
+    } else if (!initialized) overlay = rt_setting_int("overlay", "enabled", -1);
+    if (overlay >= 0) rt_overlay_enable(overlay);
+    if (dirty) ok &= rt_settings_save();
+    if (!initialized || (cmd & IOS_RESET_PROFILE)) {
+        const char *texture = rt_setting("game", "texture_quality", "2");
+        if (texture[0] >= '0' && texture[0] <= '2' && !texture[1]) save_texture_quality(texture);
+    }
+    if (scale_before != rt_gfx_render_scale()) request_resize();
+    initialized = 1;
+    ios_quality_revision++;
+    fprintf(stderr, "[gfx] iOS quality=%d native=%d render=%d%% fps=%d%s\n", preset, native,
+            rt_gfx_render_scale(), rt_gfx_fps_limit(), ok ? "" : " (settings write failed)");
+}
+#endif
 
 /* ---- commands from the menu ---- */
 static int valid(const GfxKey *k, const char *val, char *out, size_t n) {
@@ -383,11 +580,7 @@ void rt_gfx_command(const char *cmd) {
     if (clear) { extern int rt_setting_del(const char *, const char *); rt_setting_del(k->sec, k->ini); }
     else rt_setting_set(k->sec, k->ini, v);
     rt_settings_save();
-    if (!strcmp(key, "texture_quality")) {   /* the game reads this file at start-up (the launcher writes it too) */
-        extern const char *rt_host_path(const char *, char *, size_t); char hp[1024];
-        rt_host_path("/storage/emulated/0/Android/data/com.activision.callofduty.wzm310x/files/local-texture-quality.txt", hp, sizeof hp);
-        FILE *f = fopen(hp, "rb"); if (f) { fclose(f); f = fopen(hp, "wb"); if (f) { fputs(v, f); fclose(f); } }
-    }
+    if (!strcmp(key, "texture_quality")) save_texture_quality(v);
     fprintf(stderr, "[gfx] %s = %s\n", key, v); fflush(stderr);
     if (!strcmp(key, "render_scale") && rt_gfx_render_scale() != scale_before) request_resize();
     else if (!strcmp(key, "overlay")) rt_overlay_enable(atoi(v));
@@ -524,6 +717,10 @@ int rt_gfx_cfg_lua(char *buf, size_t n) {
                             o += snprintf(buf + o, n - o, "%s=\"%s\",", k->key, w); }
         else o += snprintf(buf + o, n - o, "%s=%g,", k->key, atof(v));
     }
+#ifdef WZM_IOS
+    if (o < (int)n - 100) o += snprintf(buf + o, n - o, "platform=\"ios\",ios_quality_rev=%u,ios_native=%d,pad_connected=%d,",
+                                        ios_quality_revision, !!(ios_active_quality() & IOS_NATIVE),rt_ios_pad_connected());
+#endif
     { const char *lg = rt_game_lang(); if (o < (int)n - 24) o += snprintf(buf + o, n - o, "lang=\"%s\",", (lg && !strcmp(lg, "zh")) ? "zh" : "en"); }
     { extern int rt_kbm_cfg_lua(char *, size_t); if (o < (int)n - 16) o += rt_kbm_cfg_lua(buf + o, n - o); }
     if (o < (int)n - 48) o += snprintf(buf + o, n - o, "tier_base=%d,tier=%d,", rt_tier_base, rt_tier);
@@ -537,7 +734,7 @@ int rt_gfx_cfg_lua(char *buf, size_t n) {
         w[j] = 0;
         if (o < (int)n - 96) o += snprintf(buf + o, n - o, "last_map=\"%s\",", w);
     }
-#ifdef __APPLE__
+#if defined(__APPLE__) && !defined(WZM_IOS)
     o = append_apple_overlay_lua(buf, n, o);
 #endif
     o += snprintf(buf + o, n - o, "}");

@@ -120,7 +120,7 @@ cp out/work/build/wzm out/WZM/wzm
 ```
 
 ### 实验性 iOS 目标与上游文档
-- 实验性 iOS ARM64 构建与 IPA 打包：`python3 build.py --help`（`--target ios`）与 `tools/package_ios_ipa.py`。
+- [iOS 真机构建、资源包和画质设置](./IOS.md)
 - 原上游静态重编译技术文档见 **[README_UPSTREAM.md](./README_UPSTREAM.md)** 与 **[CONTENT.md](./CONTENT.md)**。
 
 </details>

@@ -146,15 +146,89 @@ static void lx_pointer_to(float cx, float cy);                         /* contro
 static RtInputEv tq[TQN]; static int tq_head, tq_len;
 static CRITICAL_SECTION tq_cs; static int tq_init;
 static int64_t now_ms_(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000; }
+#ifdef WZM_IOS
+static unsigned tq_fingers, tq_synthetic, tq_scheduled;
+/* Invalidate stale gestures on suspension or overflow. Keep controller
+ * key releases, otherwise a held Back button could survive cancellation. */
+static void tq_cancel_locked(void) {
+    tq_fingers = tq_synthetic = tq_scheduled = 0;
+    int keep = 0;
+    for (int i = 0; i < tq_len && keep < TQN - 1; ++i) {
+        RtInputEv *e = &tq[(tq_head + i) % TQN];
+        if (e->type != RT_IN_TOUCH) tq[(tq_head + keep++) % TQN] = *e;
+    }
+    tq_head = (tq_head + TQN - 1) % TQN;
+    tq_len = keep + 1;
+    tq[tq_head] = (RtInputEv){ .type = RT_IN_TOUCH, .action = 3, .id = -1, .t_ms = now_ms_() };
+}
+void rt_ios_cancel_input(void) {
+    if (!__atomic_load_n(&tq_init, __ATOMIC_ACQUIRE)) return;
+    EnterCriticalSection(&tq_cs);
+    tq_cancel_locked();
+    LeaveCriticalSection(&tq_cs);
+    rt_ios_input_wake();
+}
+int rt_ios_next_action(int64_t now_ms) {
+    EnterCriticalSection(&tq_cs);
+    int action = tq_len && tq[tq_head].due_ms <= now_ms ? tq[tq_head].action : -1;
+    LeaveCriticalSection(&tq_cs);
+    return action;
+}
+#endif
 static void tq_add(const RtInputEv *ev) {
+#ifdef WZM_IOS
+    if (!__atomic_load_n(&tq_init, __ATOMIC_ACQUIRE) ||
+        (ev->type == RT_IN_TOUCH && (unsigned)ev->id >= RT_MAX_PTR)) return;
+#else
     if (!tq_init) return;
+#endif
     EnterCriticalSection(&tq_cs);
     RtInputEv *last = tq_len ? &tq[(tq_head + tq_len - 1) % TQN] : NULL;
+#ifdef WZM_IOS
+    if (ev->type == RT_IN_TOUCH) {
+        /* Controller gestures reuse the same pointer IDs. Real touches
+         * take priority, including over a delayed synthetic release. */
+        if (ev->from_uikit && ev->action == 0 && tq_scheduled) {
+            tq_cancel_locked();
+            last = NULL;
+        }
+        unsigned *active = ev->from_uikit ? &tq_fingers : &tq_synthetic;
+        unsigned mask = ev->moved ? ev->moved : (1u << ev->id);
+        int tracked = (*active & mask) != 0;
+        if ((!ev->from_uikit && tq_fingers) || (ev->action == 0 ? tracked : !tracked)) {
+            LeaveCriticalSection(&tq_cs);
+            return;
+        }
+        if (ev->action == 0) {
+            *active |= mask;
+            if (!ev->from_uikit) ++tq_scheduled;
+        } else if (ev->action == 1 || ev->action == 3) *active &= ~mask;
+    }
+    if (ev->moved && last && last->moved) {
+        /* Coalesce all changed fingers, not just consecutive samples of
+         * one finger. Never move a sample past a down/up boundary. */
+        for (int i = 0; i < RT_MAX_PTR; ++i) if (ev->moved & (1u << i)) {
+            last->move_x[i] = ev->move_x[i];
+            last->move_y[i] = ev->move_y[i];
+        }
+        last->moved |= ev->moved;
+        last->t_ms = ev->t_ms;
+    } else if (tq_len == TQN) {
+        tq_cancel_locked();
+    } else if (!ev->moved || tq_len < TQN - 2 * RT_MAX_PTR) {
+        tq[(tq_head + tq_len++) % TQN] = *ev;
+    }
+    LeaveCriticalSection(&tq_cs);
+    /* Synthetic gestures can originate in the host pump itself. They
+     * retain their scheduled cadence and must not wake their own loop. */
+    if (ev->from_uikit) rt_ios_input_wake();
+#else
     if (ev->type == RT_IN_TOUCH && ev->action == 2 && last && last->type == RT_IN_TOUCH && last->action == 2 && last->id == ev->id &&
         last->due_ms <= last->t_ms) { last->x = ev->x; last->y = ev->y; last->t_ms = ev->t_ms; }    /* coalesce moves of one finger */
     else if (tq_len < TQN) { tq[(tq_head + tq_len) % TQN] = *ev; tq_len++; }
     LeaveCriticalSection(&tq_cs);
     extern void rt_io_signal(void); rt_io_signal();                                        /* wake the main loop */
+#endif
 }
 static void tq_touch_g(int action, int finger, float x, float y, int64_t due) {   /* x, y in the game's window pixels */
     { static int np = 0; if (np < 20 && action != 2) { np++; fprintf(stderr, "[window] finger %d %s at %.0f,%.0f\n", finger,
@@ -972,7 +1046,13 @@ int rt_input_next(RtInputEv *e, int64_t now_ms) {
     if (!tq_init) return 0;
     int got = 0;
     EnterCriticalSection(&tq_cs);
-    if (tq_len && tq[tq_head].due_ms <= now_ms) { *e = tq[tq_head]; tq_head = (tq_head + 1) % TQN; tq_len--; got = 1; }
+    if (tq_len && tq[tq_head].due_ms <= now_ms) {
+        *e = tq[tq_head]; tq_head = (tq_head + 1) % TQN; tq_len--; got = 1;
+#ifdef WZM_IOS
+        if (e->type == RT_IN_TOUCH && !e->from_uikit && e->id >= 0 &&
+            (e->action == 1 || e->action == 3) && tq_scheduled) --tq_scheduled;
+#endif
+    }
     LeaveCriticalSection(&tq_cs);
     return got;
 }
@@ -1500,8 +1580,14 @@ void rt_window_open(void) {
     WaitForSingleObject(ready, 10000);
     fprintf(stderr, "[window] %dx%d window %s\n", win_w, win_h, win_hwnd ? "open" : "could not be created");
 #else
-    InitializeCriticalSection(&tq_cs); tq_init = 1;
+    InitializeCriticalSection(&tq_cs);
+#ifdef WZM_IOS
     lx_window_open();
+    __atomic_store_n(&tq_init, 1, __ATOMIC_RELEASE);
+#else
+    tq_init = 1;
+    lx_window_open();
+#endif
     fprintf(stderr, "[window] %dx%d window %s\n", win_w, win_h, win_hwnd ?
 #ifdef WZM_IOS
             "open (UIKit/Metal)"

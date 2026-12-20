@@ -139,3 +139,9 @@ fe6a84  # [oldmap] techsets zone name of a converted map installed from a recipe
 1cd9e08  # [glyph] Lua native PreCacheGlyphs: [graphics] glyph_precache=0 skips it in a match (rt.c, stutter 2026-12-10)
 199a694  # [oldmap] visibility job: surface bitset -> draw list; converted maps get every surface visible (rt.c, Luxury 2026-12-10)
 21efd58  # [humanbots] bot user command builder (server client, usercmd): human-like bots, BR + multiplayer (lab_offline.c lab_hb_hook, 2026-12-10)
+17112ec  # [ios] Mem_Paged_ReserveVirtual(pool, size, name): log & clamp sparse VA reservations on iOS without extended-virtual-addressing (rt.c)
+24c2adc  # [ios] StreamVA init (1.75 GB + 7.00 GB sparse VA): compact sizes when iOS VA pool is shrunk (rt.c)
+4585be4  # iOS local practice: acceleration called from 0x4593684 uses walking speed in noclip only
+17151f8  # iOS: compact empty PMem zones before the first allocation
+17171c0  # iOS: finish sizing the Mem_Virtual free list before first use
+1715320  # iOS: match Mem_Virtual's reservation to its compact descriptor

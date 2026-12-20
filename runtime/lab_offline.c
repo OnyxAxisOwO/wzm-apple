@@ -1605,7 +1605,37 @@ static void sv_timing(void) {
         lt0 = lt; w0 = w; wwin = w; lagmin = 1e9; lagmax = -1e9; gapmax = 0; nfr = 0; nlate = 0; memset(gh, 0, sizeof gh); memset(sh, 0, sizeof sh);
     }
 }
+static volatile int lobby_hosting;   /* [lobbykeep] lan:lobby_hosting (wzmGraphics.lua G.lanHost / G.lanStop) */
+#ifdef WZM_IOS
+#include "ios_loading.h"
+static int ios_scene;
+int rt_ios_scene(void) { return __atomic_load_n(&ios_scene, __ATOMIC_ACQUIRE); }
+static void ios_set_scene(int scene) {
+    int previous = __atomic_exchange_n(&ios_scene, scene, __ATOMIC_ACQ_REL);
+    if (previous != scene) fprintf(stderr, "[ios] scene %d -> %d\n", previous, scene);
+}
+#include "ios_practice.inc"
+#include "ios_supplies.inc"
+#endif
 int lab_br_hook(Ctx *c, uint64_t off) {
+#ifdef WZM_IOS
+    if (off == 0x40789c0) {
+        practice_frame(c->x[0]);
+        practice_supplies(c,c->x[0]);
+        uint64_t player = 0;
+        int third = practice_camera(c->x[0], &player);
+        if (third >= 0) {
+            BrSave saved; br_save(c, &saved);
+            lab_call(c, 0x47413d8, player, (uint64_t)third, 0, 0);
+            br_load(c, &saved);
+            fprintf(stderr, "[practice] third-person camera %s (active=%d)\n",
+                    third ? "on" : "off", !!(BR_RD32(player + 0x28) & 0x20000));
+        }
+        if (rt_ios_scene() == IOS_LOADING_MAP && (rt_practice_status() & PRACTICE_READY))
+            ios_set_scene(IOS_PLAYING);
+    }
+    if (off == 0x40a4a90 && practice_protected(c->x[0])) { c->x[0] = 0; return 1; }
+#endif
     if (sv.on) {   /* [survival] */
         if (off == 0x40a4a90) { if (c->x[0] && sv_damage(c)) { c->x[0] = 0; return 1; } }
         else if (off == 0x40789c0) { BrSave s0; br_save(c, &s0); sv_client(c, s0.x[0]); br_load(c, &s0); }
@@ -1644,6 +1674,9 @@ static void lab_create_match(Ctx *c, const char *map, int squad) {
     lab_call6(c, 0x145c9f0, party, 0, 0, flags, (uint64_t)(uint32_t)max_players, 0);
     fprintf(stderr, "[lab] local match lobby created: map %s, squad %d, max players %d, flags %#llx\n", map, squad, max_players, (unsigned long long)flags);
     lab_br_reset(map, squad, max_players);
+#ifdef WZM_IOS
+    practice_begin();
+#endif
     fflush(stderr);
     memcpy(c->x, saved, sizeof saved);
 }
@@ -1873,10 +1906,24 @@ static void eq_from_lua(const char *json) {
 }
 
 static void lab_dispatch(Ctx *c, const char *result) {
+#ifdef WZM_IOS
+    practice_lobby_event(result);
+    if (!strcmp(result, "local-play:match-start-queued") || !strncmp(result, "local-play:lan-lobby-start:", 27))
+        ios_set_scene(IOS_LOADING_MAP);
+    else if (!strcmp(result, "local-play:ready-again") || !strncmp(result, "local-play:rules-not-applied", 28) ||
+             !strncmp(result, "menu=MainMenuMobile;", 20)) ios_set_scene(IOS_LOBBY);
+#endif
     lab_session_fix(c);
     static char last[256] = {0};
     if (strncmp(last, result, sizeof last - 1) != 0) {
         snprintf(last, sizeof last, "%s", result);
+#ifdef WZM_IOS
+        /* Applying a profile can return thousands of bytes of customization
+         * data. Do not push the user's entire profile through the log pipe. */
+        if (!strncmp(result, "equipment-save:", 15))
+            fprintf(stderr, "[lab] equipment-save (%zu bytes)\n", strlen(result) - 15);
+        else
+#endif
         fprintf(stderr, "[lab] %s\n", result);
         fflush(stderr);
     }
@@ -2137,6 +2184,9 @@ void lab_side_keep_frame(Ctx *c) {
 }
 
 static void lab_lan_cmd(Ctx *c, const char *cmd) {
+#ifdef WZM_IOS
+    practice_net_command(cmd);
+#endif
     if (!strcmp(cmd, "search") || !strcmp(cmd, "lobby_poll")) {   /* lobby_poll: [lobby] a guest asks the host for its settings (quiet) */
         lab_call(c, LAN_CLEAR, (uint64_t)-1, 1, 0, 0);
         lab_call(c, LAN_RESET, 0, 0, 0, 0);
@@ -2265,9 +2315,11 @@ static void lab_lan_cfg(char *cfg, size_t cap) {
  * lan:lobby_mem=<note>. Native -> Lua: cfg lobby_infos={'<age s>|<hostname>|<payload>',..}, lobby_mem='<note>'. */
 #define LOBBY_MAX 6
 static char lobby_set[400], lobby_mem[300];
-static volatile int lobby_hosting;   /* [lobbykeep] lan:lobby_hosting (wzmGraphics.lua G.lanHost / G.lanStop) */
 static volatile int lobby_drops = 0, lobby_drop_why = 0;   /* party left with an error / lobby error (rt.c hooks): count, last reason */
 void lab_lobby_drop(int kind, int reason) {
+#ifdef WZM_IOS
+    practice_reset(1);
+#endif
     lobby_drop_why = kind * 1000 + (reason & 0x3ff); __atomic_add_fetch(&lobby_drops, 1, __ATOMIC_SEQ_CST);
     fprintf(stderr, "[lobby] dropped from the party (kind %d, reason %d)\n", kind, reason); fflush(stderr);
 }
@@ -2401,6 +2453,10 @@ static void lab_nk_tick(Ctx *c, uint64_t L) {
 }
 #endif /* WZM_OLDMAPS */
 static void lab_gfx_tick(Ctx *c, uint64_t L) {
+#ifdef WZM_IOS
+    extern void rt_ios_apply_quality(void);
+    rt_ios_apply_quality();
+#endif
     br_circle_tick(c);   /* BR bot director: the safe circle */
     lab_exec_file(c, L);
     extern int rt_gfx_cfg_lua(char *, size_t); extern void rt_gfx_command(const char *); extern volatile int rt_gfx_toggle_request;
@@ -2410,6 +2466,9 @@ static void lab_gfx_tick(Ctx *c, uint64_t L) {
     { static int lan_poll = 0; if (lan_poll) lab_lan_poll(c); lab_lan_cfg(cfg, sizeof cfg); lab_surv_cfg(cfg, sizeof cfg);   /* [survival] */
       lab_lobby_cfg(cfg, sizeof cfg);   /* [lobby] */
       extern volatile int rt_lan_poll_want; lan_poll = rt_lan_poll_want; }
+#ifdef WZM_IOS
+    practice_enemy_cfg(cfg, sizeof cfg);
+#endif
     int toggle = __atomic_exchange_n(&rt_gfx_toggle_request, 0, __ATOMIC_SEQ_CST) ? 1 : 0;
     static char *src; static size_t cap;
     size_t need = wzm_gfx_lua_len + sizeof cfg + 128;
@@ -2452,6 +2511,10 @@ static void lab_gfx_tick(Ctx *c, uint64_t L) {
         else if (!strncmp(p, "lan:", 4)) { extern volatile int rt_lan_poll_want; if (!strcmp(p + 4, "poll=1")) rt_lan_poll_want = 1; else if (!strcmp(p + 4, "poll=0")) rt_lan_poll_want = 0; else lab_lan_cmd(c, p + 4); }
         else if (!strncmp(p, "surv:", 5)) surv_cmd(p + 5);   /* [survival] */
         else if (!strncmp(p, "log:", 4)) { fprintf(stderr, "[gfx] %s\n", p + 4); fflush(stderr);
+#ifdef WZM_IOS
+            if (!strcmp(p+4, "menu=MainMenuMobile") && rt_ios_scene() != IOS_LOADING_MAP) ios_set_scene(IOS_LOBBY);
+            if (!strcmp(p+4, "menu=MobileIngameLoadoutSelection")) ios_set_scene(IOS_PLAYING);
+#endif
             if (strstr(p, "menu=MainMenuMobile")) { extern void rt_prefetch_boot_done(void); rt_prefetch_boot_done(); } }
         else if (!strncmp(p, "dump:", 5)) {   /* WZM_GFX_PROBE=1: what the game's settings menus are made of */
             static FILE *pf; if (!pf) pf = fopen("gfx_probe.txt", "wb");

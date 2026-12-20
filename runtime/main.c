@@ -135,6 +135,12 @@ void rt_crypto_selftest(Ctx *c) {
 #include <mach/task_info.h>
 #include <pthread.h>
 #endif
+#ifdef WZM_IOS
+/* Reuse the input thread's controller scan. The UI thread must not
+ * enumerate GameController devices every time it refreshes the menu. */
+static int ios_pad_connected;
+int rt_ios_pad_connected(void) { return __atomic_load_n(&ios_pad_connected,__ATOMIC_RELAXED); }
+#endif
 /* process CPU use since this consumer's last call (k = 0 console, 1 log, 2 overlay), in % of one core (400% = four cores busy) */
 double rt_cpu_percent(int k, int *ncores) {
 #ifdef _WIN32
@@ -223,6 +229,14 @@ void rt_mem_line(char *b, size_t n) {
     rt_mem_numbers(&phys, &rss);
     if (phys > 0.0 || rss > 0.0)
         snprintf(b, n, " | mem: footprint %.0f MB, resident %.0f MB", phys, rss);
+#if defined(WZM_IOS) && WZM_DEV
+    if (rt_img_base) {
+        uint64_t desc = IMG(0x713aa20);
+        size_t used = strlen(b);
+        if (used < n) snprintf(b+used,n-used," | arenas %llu/%llu/%llu/%llu KiB",
+            ld64(desc+0x340)>>10,ld64(desc+0x680)>>10,ld64(desc+0x9c0)>>10,ld64(desc+0xd00)>>10);
+    }
+#endif
 #else
     (void)n;
 #endif
@@ -501,6 +515,9 @@ static void stage4(Ctx *c) {
     else {   /* [cdnagg] the list of content packages (cdn_agg.h) is normally written by the content setup */
         struct stat ist; char ip[2048]; extern const char *rt_host_path(const char *, char *, size_t);
         rt_host_path("/storage/emulated/0/Android/data/" PKG "/files/shard_cache/abb52c86314bfe23h09d1370ab70f589d1682ec5", ip, sizeof ip);
+#ifdef WZM_IOS
+        if (!getenv("WZM_IOS_BOOT_FILES"))
+#endif
         if (stat("abb52c86.decoded", &ist) != 0 && stat(ip, &ist) == 0) { pump(c, 2500); rt_dump_decoded(c, "/storage/emulated/0/Android/data/" PKG "/files/shard_cache/abb52c86314bfe23h09d1370ab70f589d1682ec5", "abb52c86"); }
     }
     double t0 = now_s(), next = t0 + 10;
@@ -526,6 +543,10 @@ static void stage4(Ctx *c) {
     if (keydn_fn && keyup_fn) fprintf(stderr, "[key] keyboard -> Android key events (Esc = BACK)\n");
     static int kbm_ready = 0; const int kbm_mouse_dev = 19, kbm_kbd_dev = 3;   /* keyboard + mouse announced (block below) */
     while (now_s() - t0 < run_s) {
+#ifdef WZM_IOS
+        extern int rt_ios_is_background(void);
+        if (rt_ios_is_background()) { usleep(50000); next = now_s() + 10; continue; }
+#endif
         rt_looper_pump(c, 15);
         {
             /* Pointer table (Android keeps pointers ordered by index; ids are our finger numbers). A press must stay
@@ -533,19 +554,38 @@ static void stage4(Ctx *c) {
              * back (an instant click / key tap) would never be seen -- so a release waits until >= 80 ms after its press
              * was delivered (the queue waits behind it, keeping the order). */
             static int nptr = 0, pid[RT_MAX_PTR]; static float px[RT_MAX_PTR], py[RT_MAX_PTR];
+#ifdef WZM_IOS
+            static int moved;
+#endif
             static double fdown_at[8], kdown_at[512]; static int64_t gesture_down_ms;
             static long long fdown_frame[8], kdown_frame[512]; extern long long rt_vk_frames_total(void);
             static int have_held = 0; static RtInputEv held; static int ntl = 0, nkl = 0;
             for (;;) {
                 struct timespec ts_; clock_gettime(CLOCK_MONOTONIC, &ts_); int64_t now_ms = (int64_t)ts_.tv_sec * 1000 + ts_.tv_nsec / 1000000;
                 RtInputEv e;
-                if (have_held) { e = held; have_held = 0; }
+                if (have_held) {
+                    e = held; have_held = 0;
+#ifdef WZM_IOS
+                    if (e.type == RT_IN_TOUCH && rt_ios_next_action(now_ms) == 3) continue;
+#endif
+                }
                 else if (!rt_input_next(&e, now_ms)) break;
                 int is_release = (e.type == RT_IN_TOUCH && (e.action == 1 || e.action == 3)) || (e.type == RT_IN_KEY && e.action == 1) || (e.type == RT_IN_MOUSE && e.action == 12);
                 double since = e.type == RT_IN_TOUCH ? now_s() - fdown_at[e.id & 7] : now_s() - kdown_at[e.id & 511];
                 long long frames = rt_vk_frames_total() - (e.type == RT_IN_TOUCH ? fdown_frame[e.id & 7] : kdown_frame[e.id & 511]);
                 /* the press must be seen by the game: >= 80 ms AND >= 2 presented frames since it was delivered (at low
                  * frame rates 80 ms is less than one frame), but never held for more than a second */
+#ifdef WZM_IOS
+                /* Only hold a stationary, single-finger tap for one frame.
+                 * A new gesture or cancellation must not queue behind it. */
+                if (e.type == RT_IN_TOUCH) {
+                    if (e.action == 1 && !moved && nptr == 1 && pid[0] == e.id &&
+                        frames < 1 && since < 0.05 && rt_ios_next_action(now_ms) < 0) {
+                        held = e; have_held = 1; break;
+                    }
+                    is_release = 0;
+                }
+#endif
                 if (is_release && since < 1.0 && (since < 0.08 || frames < 2)) { held = e; have_held = 1; break; }     /* deliver on a later pass */
                 if (e.type == RT_IN_KEY) {
                     if (!keydn_fn || !keyup_fn) continue;
@@ -574,27 +614,62 @@ static void stage4(Ctx *c) {
                     continue;
                 }
                 if (!touch_fn) continue;
-                { extern void rt_vk_touch_scale(float *, float *); float sx, sy; rt_vk_touch_scale(&sx, &sy); e.x *= sx; e.y *= sy; }   /* window -> render pixels */
+                extern void rt_vk_touch_scale(float *, float *);
+                float sx, sy; rt_vk_touch_scale(&sx, &sy); e.x *= sx; e.y *= sy;
+                int64_t sample_ms = now_ms;
+#ifdef WZM_IOS
+                if (e.from_uikit) sample_ms = e.t_ms;
+                if (sample_ms < rt_touch.ev_ms) sample_ms = rt_touch.ev_ms;
+#endif
                 int idx = -1; for (int i = 0; i < nptr; i++) if (pid[i] == e.id) idx = i;
                 int act;
                 if (e.action == 0) {                                     /* finger down */
                     if (idx >= 0 || nptr >= RT_MAX_PTR) continue;
-                    idx = nptr; while (idx > 0 && pid[idx - 1] > e.id) { pid[idx] = pid[idx - 1]; px[idx] = px[idx - 1]; py[idx] = py[idx - 1]; idx--; }
+                    idx = nptr;
+#ifdef WZM_IOS
+                    /* Keep an existing thumb at index zero when a freed lower ID is reused. */
+                    moved = nptr != 0;
+#else
+                    while (idx > 0 && pid[idx - 1] > e.id) { pid[idx] = pid[idx - 1]; px[idx] = px[idx - 1]; py[idx] = py[idx - 1]; idx--; }
+#endif
                     pid[idx] = e.id; px[idx] = e.x; py[idx] = e.y; nptr++;
                     act = nptr == 1 ? 0 : 5;                             /* ACTION_DOWN / ACTION_POINTER_DOWN */
-                    fdown_at[e.id & 7] = now_s(); fdown_frame[e.id & 7] = rt_vk_frames_total(); if (nptr == 1) gesture_down_ms = now_ms;
+                    fdown_at[e.id & 7] = now_s(); fdown_frame[e.id & 7] = rt_vk_frames_total(); if (nptr == 1) gesture_down_ms = sample_ms;
+#ifdef WZM_IOS
+                } else if (e.moved) {  /* one ACTION_MOVE carrying all changes from this UIKit sample */
+                    int changed = 0;
+                    for (int i = 0; i < nptr; ++i) if (e.moved & (1u << pid[i])) {
+                        px[i] = e.move_x[pid[i]] * sx; py[i] = e.move_y[pid[i]] * sy;
+                        changed = 1;
+                    }
+                    if (!changed) continue;
+                    moved = 1; act = 2; idx = 0;
+                } else if (e.action == 3 && e.id < 0) {
+                    if (!nptr) continue;
+                    act = 3; idx = 0;
+#endif
                 } else if (e.action == 2) {                              /* move */
                     if (idx < 0) continue; px[idx] = e.x; py[idx] = e.y; act = 2; idx = 0;
                 } else {                                                 /* up / cancel */
                     if (idx < 0) continue; px[idx] = e.x; py[idx] = e.y;
+#ifdef WZM_IOS
+                    /* A partial UIKit cancellation removes only this pointer. */
+                    if (e.action == 3 && nptr > 1) e.action = 1;
+#endif
                     act = e.action == 3 ? 3 : nptr == 1 ? 1 : 6;         /* ACTION_CANCEL / ACTION_UP / ACTION_POINTER_UP */
                     if (act == 3) idx = 0;
                 }
                 rt_touch.action = act; rt_touch.idx = idx; rt_touch.nptr = nptr;
                 for (int i = 0; i < nptr; i++) { rt_touch.ids[i] = pid[i]; rt_touch.xs[i] = px[i]; rt_touch.ys[i] = py[i]; }
-                rt_touch.down_ms = gesture_down_ms; rt_touch.ev_ms = now_ms;
+                rt_touch.down_ms = gesture_down_ms; rt_touch.ev_ms = sample_ms;
                 c->x[0] = rt_jni_env; c->x[1] = g_activity; c->x[2] = handle; c->x[3] = motion_ev; c->x[30] = 0;
                 rt_call(c, touch_fn);
+#ifdef WZM_IOS
+                if (act==2 && e.from_uikit) {
+                    rt_ios_count_touch(IOS_TOUCH_SENT);
+                    if (c->x[0]&1) rt_ios_count_touch(IOS_TOUCH_HANDLED);
+                }
+#endif
                 if (ntl < 40 && act != 2) { ntl++; static const char *const an[] = { "down", "up", "move", "cancel", "?", "pointer-down", "pointer-up" };
                     fprintf(stderr, "[touch] %s finger %d at %.0f,%.0f (%d down) -> handled %d\n", an[act], e.id, e.x, e.y, nptr, (int)(c->x[0] & 1)); }
                 if (act == 3) nptr = 0;
@@ -633,6 +708,9 @@ static void stage4(Ctx *c) {
                     if (ok && slot != 4) { uint16_t kb = 0; float ka[6] = { 0 };
                         if (rt_pad_read(4, &kb, ka)) { b |= kb; for (int a2 = 0; a2 < 6; a2++) if (fabsf(ka[a2]) > fabsf(ax[a2])) ax[a2] = ka[a2]; } }
                     if (!ok) { fprintf(stderr, "[pad] controller %d disconnected\n", slot);
+#ifdef WZM_IOS
+                        __atomic_store_n(&ios_pad_connected,0,__ATOMIC_RELAXED);
+#endif
                         if (f_disc) { c->x[0] = rt_jni_env; c->x[1] = g_activity; c->x[2] = (uint64_t)dev; c->x[30] = 0; rt_call(c, f_disc); }
                         slot = -1; sent = 0; memset(sent_ax, 0, sizeof sent_ax); next_scan = now_s() + 1.0; }
                 } else if (now_s() >= next_scan) {
@@ -640,6 +718,9 @@ static void stage4(Ctx *c) {
                     static const int order[] = { 0, 1, 2, 3, 5, 4 };   /* XInput pads, Switch Pro (5), then keyboard + mouse (4) */
                     for (int k2 = 0; k2 < 6 && !ok; k2++) if (rt_pad_read(order[k2], &b, ax)) { ok = 1; slot = order[k2]; }
                     if (ok) {
+#ifdef WZM_IOS
+                        __atomic_store_n(&ios_pad_connected,1,__ATOMIC_RELAXED);
+#endif
                         /* Paddleboat's GameControllerDeviceInfo: { deviceId, vendorId, productId, axis bits 0-31, axis bits 32-63,
                          * controller number, flags } and min / max / flat / fuzz for 48 axes. Xbox Wireless Controller over
                          * Bluetooth as Android reports it: X Y Z RZ HAT_X HAT_Y LTRIGGER RTRIGGER GAS BRAKE. */
@@ -708,6 +789,9 @@ static void stage4(Ctx *c) {
              * [input] keyboard_mouse=0 turns this off. */
             static int on = -1, nml = 0; static double next_k; static float scale = 1.0f;
             extern const char *rt_setting(const char *, const char *, const char *); extern int rt_in_frontend(void);
+#ifdef WZM_IOS
+            if (on < 0) on = 0;  /* UIKit delivers touches, no virtual desktop mouse */
+#endif
             if (on < 0) { on = atoi(rt_setting("input", "keyboard_mouse", "1")); scale = (float)atof(rt_setting("input", "mouse_scale", "1.0")); if (scale <= 0) scale = 1.0f; }
             if (on && !kbm_ready && touch_fn && now_s() >= next_k) {
                 uint64_t f_kb = rt_find_native("?", "onKeyboardConnected"), f_ms = rt_find_native("?", "onMouseConnected");
@@ -749,6 +833,16 @@ static void stage4(Ctx *c) {
          * drives the CDNi install forward). WZM_TOS_POLL=0 disables. */
         static double tos_next = 0; if (tos_next == 0) tos_next = t0 + 1.4;
         int tos_on = !(getenv("WZM_TOS_POLL") && !strcmp(getenv("WZM_TOS_POLL"), "0"));
+#ifdef WZM_IOS
+        /* The frontend becomes active once the install is complete. Polling
+         * after that point keeps allocating JNI strings throughout a match. */
+        static int ios_boot_finished;
+        if (!ios_boot_finished && bs_step >= 2 && rt_img_base) {
+            int scene = (int)ld32(rt_img_base + 0xba11cb8);
+            ios_boot_finished = (scene == 8 || scene == 9);
+        }
+        if (ios_boot_finished) tos_on = 0;
+#endif
         if (bootstrap && tos_on && bs_step >= 2 && now_s() >= tos_next) {
             static const char *const qf[] = { "isPreloginFencePassed", "isCDNIFinished", "CDNIStateEnum",
                 "CDNIStateString", "GetTotalSizeToDownload", "GetDownloadedSizeInBytes" };
@@ -1792,6 +1886,7 @@ int main(int argc, char **argv) {
     rt_load_image(img, ctors, &nctor, 8192);
     fprintf(stderr, "[boot] image mapped at %#llx, %zu constructors\n", (unsigned long long)rt_img_base, nctor);
     Ctx *c = rt_new_thread_ctx();
+    if (!c) { fprintf(stderr,"[fatal] main guest thread unavailable\n"); return 1; }
     static char *gargv[] = { "wzm", NULL }; static char *genv[] = { NULL };
     for (size_t i = 0; i < nctor; i++) {
         c->x[0] = 1; c->x[1] = (uint64_t)(uintptr_t)gargv; c->x[2] = (uint64_t)(uintptr_t)genv;

@@ -96,6 +96,13 @@ if not G or G.v~=2 then
  -- Android (the Recomp Mod APK, tools/android/wzm_android.js): no PC display / mouse / key / Vulkan-fix options there;
  -- update checks and the controller choice instead.
  G.android=type(WZM_CFG)=='table' and WZM_CFG.platform=='android'
+ G.ios=type(WZM_CFG)=='table' and WZM_CFG.platform=='ios'
+ G.touchUI=G.ios or G.android
+ if G.ios then
+  for _,row in ipairs(G.tabs[1].rows) do
+   if row.key=='fps_limit' then row.opts={{0,'GAME'},{30,'30'},{40,'40'},{60,'60'},{90,'90'},{120,'120'}} end
+  end
+ end
  if G.android then
   -- MOUSE / KEYS: keyboard + mouse in a match (wzm_android.js [kbm], 2026-12-13); the mouse always aims 1:1 there, the
   -- controller rows of the PC MOUSE tab are elsewhere (CONTROLLER IN GAME MENUS on DISPLAY) or PC only (Switch Pro)
@@ -565,7 +572,12 @@ if not G or G.v~=2 then
  function G.aarSkipTick()
   local st=G.aarSkip or {} G.aarSkip=st
   local over=false
-  pcall(function() over=DataSources.inGame.MP.match.matchOver:GetValue(0)==true end)
+  -- The mobile frontend has no inGame data source until a match starts.
+  pcall(function()
+   local ig=DataSources and DataSources.inGame
+   local match=ig and ig.MP and ig.MP.match
+   over=match and match.matchOver and match.matchOver:GetValue(0)==true
+  end)
   if not over or G.aarSkipOff then st.seen=nil;st.n=0;return end
   -- [lobbykeep] a guest in an online lobby waits on the summary for the host (G.lobbyGuestWaits): pressing RETURN TO MENU
   -- would take it out of the lobby
@@ -585,6 +597,7 @@ if not G or G.v~=2 then
  end
  local navRootOurs=G.gnOursRoot or G.navRoot;G.gnOursRoot=navRootOurs
  function G.navRoot()
+  if G.ios and G.iosTouchOnly then return navRootOurs() end
   local aar=G.gnAar() if aar then return aar,'aar' end
   if not G.android or G.gnPad() then
    local se,l=G.seSummary()
@@ -697,6 +710,23 @@ if not G or G.v~=2 then
  end
  local navTickOurs=G.gnOursTick or G.navTick;G.gnOursTick=navTickOurs
  function G.navTick(cfg)
+  -- A touch-only iPhone does not need a full traversal of every menu row
+  -- at 5 Hz. Drop stale controller state exactly once on disconnect.
+  if G.ios and type(cfg)=='table' and cfg.pad_connected==0 then
+   if not G.iosTouchOnly then
+    G.iosTouchOnly=true
+    if G.navRingEl then pcall(function() G.navRingEl:RemoveFromParent() end) end
+    G.navRingEl,G.navRingFor,G.navShown=nil,nil,false
+    if G.gn.menu then G.navItems[G.gn.menu]=nil end
+    G.gn={tick=0}
+    if G.navWant and G.navWant~=0 then G.cmd('pad_nav',0) end
+    if G.wheelNav and G.wheelNav~=0 then G.cmd('wheel_nav',0) end
+    G.navWant,G.wheelNav=0,0
+   end
+   G.navSeq=tonumber(cfg.pad_nav_seq)
+   return
+  end
+  G.iosTouchOnly=nil
   G.gn.tick=G.gn.tick+1
   -- B on a game menu whose back button did nothing (or has none): leave it like the Android Back key would
   if G.gn.backFor and G.gn.tick-G.gn.backAt>=3 then
@@ -771,6 +801,7 @@ if not G or G.v~=2 then
   end
  end
  function G.set(key,value)
+  if G.ios and G.cfg.ios_native==1 and key=='render_scale' then value=100 end
   if key=='engine_upscaler' and not G.android then   -- [fsr4]
    local ml=(value=='fsr4') and 1 or 0
    G.cfg.upscaler_ml=ml;G.pending[#G.pending+1]='set:upscaler_ml='..ml
@@ -877,6 +908,11 @@ if not G or G.v~=2 then
   CONTROLS={{'keyboard_mouse','KEYBOARD AND MOUSE'},{'switch_layout','CONTROLLER'},{'kb:move_forward','KEYS','SET REPLACES, ADD ADDS ONE (UP TO 4), RESET RESTORES THE DEFAULT, ESC CANCELS'}},
   ADVANCED={{'vt_decode','PC PORT FIXES','ON IS RECOMMENDED; TURN ONE OFF ONLY TO TEST'},{'shadow_compare_fix','EXPERIMENTAL','EARLIER TEST SWITCHES; OFF / DEFAULT IS RECOMMENDED'}},
  }
+ if G.ios then
+  G.DESC.menu_style=G.DESC.menu_style_set
+  G.DESC.overlay='Show frame rate and frame time during play'
+  G.HEADS.ADVANCED[1][2]='PORT FIXES'
+ end
  -- the old seven tabs -> four (DISPLAY, GRAPHICS, CONTROLS, ADVANCED); rows keep their order
  function G.gfxRegroup()
   if G.gfxGrouped then return end
@@ -928,7 +964,7 @@ if not G or G.v~=2 then
   rect(o,-1600,-900,3200,1800,0,0.94)   -- whole screen; a stretched image only covered the parent's safe area (Retroid)
   -- top bar: title, tabs (selected white with a yellow underline), build at the right
   rect(o,-1600,-540,3200,86,BLACK,0.98)
-  text(o,G.android and 'SETTINGS' or 'PC SETTINGS',-930,-515,420,36,30,'l',YEL)
+  text(o,G.touchUI and 'SETTINGS' or 'PC SETTINGS',-930,-515,420,36,30,'l',YEL)
   local tw=0 for _,t in ipairs(G.tabs) do tw=tw+34+G.utf8Cols(G.tr(t.name))*16 end tw=tw+18*(#G.tabs-1)
   local tx=-math.floor(tw/2)   -- tabs centred, as on the main menu's top bar
   for ti,t in ipairs(G.tabs) do
@@ -943,7 +979,7 @@ if not G or G.v~=2 then
   rect(o,-900,-452,1800,992,PANEL,0.92)
   local tab=G.tabs[G.tab] or G.tabs[1]
   text(o,tab.name,CX0,-418,900,64,58,'l',WHITE)
-  text(o,G.android and ('RECOMP MOD BUILD '..tostring(G.cfg and G.cfg.build or '?')..'. B / BACK CLOSES THIS PAGE.') or 'SAVED TO WZM_SETTINGS.INI. F10 OPENS THIS MENU ANYWHERE, ESC / B CLOSES IT.',CX0,-348,CW,28,21,'l',GREY)
+  text(o,G.ios and 'SETTINGS ARE SAVED AUTOMATICALLY. SWIPE TO SCROLL AND TAP DONE TO CLOSE.' or G.android and ('RECOMP MOD BUILD '..tostring(G.cfg and G.cfg.build or '?')..'. B / BACK CLOSES THIS PAGE.') or 'SAVED TO WZM_SETTINGS.INI. F10 OPENS THIS MENU ANYWHERE, ESC / B CLOSES IT.',CX0,-348,CW,28,21,'l',GREY)
   -- the rows: from line G.gfxTop as many as fit
   local L=lines(tab);local n=#L
   local function hgt(l) return l.head and HH or RH end
@@ -1292,11 +1328,14 @@ if not G or G.v~=2 then
    if G.secMapFits(G.secInfoMap(info)) then shown=shown+1   -- [section] the other side's games are not listed
    local idx=i
    local name=lanField(info,'hostname') or lanField(info,'gamertag') or ('GAME '..i)
-   local extra=(lanField(info,'mapname') or '')..' '..(lanField(info,'gametype') or '')
+   local map,mode=lanField(info,'mapname') or '',lanField(info,'gametype') or ''
+   for _,m in ipairs(maps) do if map==m.ref then map=m.name break end end
+   for _,m in ipairs(modes) do if mode==m.ref then mode=m.name break end end
+   local extra=G.tr(string.upper(map))..' '..G.tr(string.upper(mode))
    local y=-250+(shown-1)*90
    rect(o,30,y,520,80,2631720,0.9)
    text(o,string.upper(name),45,y+8,500,32,24,true)
-   text(o,string.upper(extra),45,y+44,500,26,18,true)
+   text(o,extra,45,y+44,500,26,18,true)
    button(o,'WZMLanJoin'..i,'JOIN',560,y,190,80,G.lan.joined==name,function()G.lanJoin(idx,name)end,26)
    end
   end
@@ -1328,7 +1367,7 @@ if not G or G.v~=2 then
  function G.addButton(menu)
   if G.buttonMenu==menu then return end
   G.buttonMenu=menu
-  button(menu,'WZMAdvancedGraphicsButton','ADVANCED GRAPHICS (PC)',300,-525,600,70,false,function()G.open(menu)end,24)
+  button(menu,'WZMAdvancedGraphicsButton',G.ios and 'ADVANCED GRAPHICS' or 'ADVANCED GRAPHICS (PC)',300,-525,600,70,false,function()G.open(menu)end,24)
   G.log[#G.log+1]='log:advanced graphics button added to '..tostring(G.topName)
  end
  -- One-time probe (WZM_GFX_PROBE=1): dump what the game's graphics settings are made of to gfx_probe.txt -
@@ -1474,6 +1513,33 @@ if not G or G.v~=2 then
      if want and want>=60 then local ok,cur=pcall(G.fovGet); if ok and cur~=want and pcall(G.fovSet,want) then applied[#applied+1]='game_fov='..want end end end
   G.unlocked=true
   G.log[#G.log+1]='log:game graphics settings unlocked (visual quality '..tostring(GAME[1].dvar and get(GAME[1].dvar))..', anti-aliasing '..tostring(aa and get(aa))..')'..(#applied>0 and ('; re-applied '..table.concat(applied,' ')) or '')
+ end
+ -- A UIKit preset changes the requested values, not the engine Dvars. The
+ -- watcher below only notices changes in the other direction. Sync once per
+ -- request and keep pending non-graphics commands from the open menu.
+ function G.syncIosQuality(cfg)
+  if not G.ios or not G.unlocked or not cfg or not cfg.ios_quality_rev or G.iosQualityRev==cfg.ios_quality_rev then return end
+  local keys={ios_native=true,render_scale=true,fps_limit=true,overlay=true,frame_pacing=true,
+   engine_upscaler=true,upscaler_ml=true,shadow_cascades=true,aa_mode=true,
+   texture_quality=true,texture_filter=true,anisotropy=true}
+  for _,g in ipairs(GAME) do
+   keys[g.key]=true
+   local want=tonumber(cfg[g.key])
+   if g.dvar and want and want>=0 then
+    if G.dget(g.dvar)~=want then
+     if g.key=='game_visual_quality' and G.vqMin then pcall(G.dset,G.vqMin,0) end
+     pcall(G.dset,g.dvar,want)
+    end
+    g.last=G.dget(g.dvar)
+   end
+  end
+  for key in pairs(keys) do G.cfg[key]=cfg[key] end
+  for i=#G.pending,1,-1 do
+   local key=G.pending[i]:match('^set:([%w_]+)=')
+   if key and keys[key] then table.remove(G.pending,i) end
+  end
+  G.iosQualityRev=cfg.ios_quality_rev
+  if G.overlay and G.parent then local parent=G.parent;G.close();G.open(parent) end
  end
  -- report changes made in the game's own menu so they are saved
  function G.watch()
@@ -1648,6 +1714,7 @@ if not G or G.v~=2 then
  -- and for Multiplayer botsAllies / botsOpponents / botDifficultyAllies / botDifficultyOpponents, read by the Lab's
  -- match start in defaultLua.lua). Map pictures are the game's own loading images (MP.GetLobbyMapImage).
  local BRMAPS={{ref='mp_mgl_escape4',name='REBIRTH ISLAND'},{ref='mp_mgl_verdansk',name='VERDANSK'}}
+ if G.ios then table.remove(BRMAPS,2) end   -- Verdansk exceeds the iOS memory budget during map load
  local MODEDESC={war='Two teams fight it out. First team to the score limit wins.',dom='Capture and hold the three flags to earn points.',
   koth='Capture the hardpoint and hold it while it moves around the map.',conf='Kill enemies and collect their dog tags to score.',
   dm='Everyone for themselves. First to the score limit wins.',sd='Plant or defuse the bomb. One life per round.',
@@ -1802,7 +1869,7 @@ if not G or G.v~=2 then
    local cur=G.section()
    local maps,modes=rawget(_G,'ProjectWZMMPMaps') or {},rawget(_G,'ProjectWZMMPModes') or {}
    local some={} for i=1,math.min(3,#modes) do some[#some+1]=modes[i].name end
-   local cards={{'wz','WARZONE','BATTLE ROYALE  |  RESURGENCE  |  SOLOS TO QUADS','REBIRTH ISLAND  |  VERDANSK','mp_mgl_verdansk'},   -- Verdansk's picture: Rebirth's only streams in once Rebirth is the selected map (a white card on Android)
+   local cards={{'wz','WARZONE','BATTLE ROYALE  |  RESURGENCE  |  SOLOS TO QUADS',G.ios and 'REBIRTH ISLAND' or 'REBIRTH ISLAND  |  VERDANSK','mp_mgl_verdansk'},   -- Verdansk's picture: Rebirth's only streams in once Rebirth is the selected map (a white card on Android)
 
                 {'mp','MULTIPLAYER',#modes..' MODES  |  '..#maps..' MAPS',table.concat(some,'  |  ')..(#modes>3 and '  |  MORE' or ''),maps[1] and maps[1].ref or 'mp_mgl_escape4'}}
    for i,c in ipairs(cards) do
@@ -1857,7 +1924,8 @@ if not G or G.v~=2 then
      local sel=lab.mpMode==m.ref
      rect(o,x,y,w,h,PANEL,0.95);rect(o,x,y,8,h,sel and ACCENT or 4210752,1)
      text(o,m.name,x+30,y+22,w-60,44,38,true)
-     colored(text(o,string.upper(MODEDESC[m.ref] or ''),x+30,y+82,w-60,26,16,true),GREY)
+     local desc=MODEDESC[m.ref] or ''
+     colored(text(o,G.lang()=='zh' and desc or string.upper(desc),x+30,y+82,w-60,26,16,true),GREY)
      if sel then colored(text(o,'SELECTED',x+w-180,y+12,160,26,18),ACCENT) end
      local ref=m.ref;hit(o,'WZMPlayMode_'..ref,x,y,w,h,function()lab.mpMode=ref;G.playClose()end)
     end
@@ -1895,7 +1963,7 @@ if not G or G.v~=2 then
     sel('oppDiff','DIFFICULTY','REALISTIC = VETERAN that moves, aims and shoots more like a player',{0,1,2,3,5},tonumber(lab.botDifficultyOpponents) or lab.botDifficulty or 0,function(v)lab.botDifficultyOpponents=v;lab.botDifficulty=v end,dfmt)
     -- [side] the side you play (also X / T on this page and on the main menu)
     L[#L+1]={head='YOUR SIDE'}
-    sel('side','SIDE',G.android and 'X switches it here and on the main menu' or 'X / T switch it here and on the main menu',{0,1},own,function(v) if G.side()~=v then G.sideSet(v) end end,function(v) return G.SIDES[v] end,true)
+    sel('side','SIDE',G.ios and 'Tap here or on the main menu to switch sides' or G.android and 'X switches it here and on the main menu' or 'X / T switch it here and on the main menu',{0,1},own,function(v) if G.side()~=v then G.sideSet(v) end end,function(v) return G.SIDES[v] end,true)
     local mn='MULTIPLAYER' for _,m in ipairs(rawget(_G,'ProjectWZMMPModes') or {}) do if m.ref==lab.mpMode then mn=m.name end end
     title=mn
     note=ro and (G.lobbyHostLabel()..'. ONLY THE HOST CAN CHANGE THE BOTS.') or (ffa and ('FREE-FOR-ALL: NO SIDES, ALL '..(a+op)..' BOTS PLAY FOR THEMSELVES.') or ('12 PLAYERS AT MOST: YOU + 5 '..G.SIDES[sd]..' BOTS AGAINST 6 '..G.SIDES[1-sd]..' BOTS.'))
@@ -2130,7 +2198,7 @@ if not G or G.v~=2 then
   if G.pcSideHint then pcall(G.pcSideHint.SetAlpha,G.pcSideHint,wz and 0 or 1) end
   G.pcSideSec=G.section and G.section()
   local pad=type(G.cfg)=='table' and G.cfg.pad_connected
-  if G.pcSideHint then pcall(function() G.pcSideHint:setText(G.tr(G.android and tonumber(pad)~=1 and 'TAP TO SWITCH' or (G.android and 'X  SWITCH' or 'X / T  SWITCH'))) end) end
+  if G.pcSideHint then pcall(function() G.pcSideHint:setText(G.tr(G.touchUI and tonumber(pad)~=1 and 'TAP TO SWITCH' or (G.touchUI and 'X  SWITCH' or 'X / T  SWITCH'))) end) end
   G.pcSideShown=s;G.pcSidePad=pad
  end
  -- ===== [lobby] (2026-12-05) LOBBY: the host's match settings on the guests' menus + a disconnect dialog ===================
@@ -2876,7 +2944,7 @@ if not G or G.v~=2 then
   -- SETTINGS / PC SETTINGS: bottom left, under START MATCH
   rect(o,-930,400,236,70,PANEL,0.92);text(o,'SETTINGS',-930,418,236,32,26)
   hit(o,'WZMPcSettings',-930,400,236,70,function()press(settings)end)
-  rect(o,-686,400,236,70,PANEL,0.92);text(o,G.android and 'GRAPHICS' or 'PC SETTINGS',-686,410,236,30,24);colored(text(o,G.android and '' or 'F10',-686,440,236,22,17),GREY)
+  rect(o,-686,400,236,70,PANEL,0.92);text(o,G.touchUI and 'GRAPHICS' or 'PC SETTINGS',-686,410,236,30,24);colored(text(o,G.touchUI and '' or 'F10',-686,440,236,22,17),GREY)
   hit(o,'WZMPcGraphics',-686,400,236,70,function()G.open(menu)end)
   -- play list (left): MAP (with the map picture), MODE, BOTS, then LAN PLAY and GEAR UP
   G.pcPlayHdr=colored(text(o,'MULTIPLAYER',-930,-418,480,30,26,true),ACCENT);G.pcPlayHdrV=nil   -- [lobby] 'SET BY THE HOST' for guests
@@ -3807,7 +3875,7 @@ if not G or G.v~=2 then
   local PCTABS={'PLAY','WEAPONS','OPERATORS','BARRACKS'}
   local function tabBar(o,cur)
    R(o,-1200,-540,2400,86,DRK,0.95);R(o,-1200,-456,2400,4,15000660,1)
-   T(o,'WZM  PC',-930,-515,420,36,30,true,ACC)
+   T(o,G.ios and 'WZM' or 'WZM  PC',-930,-515,420,36,30,true,ACC)
    local tw=0 for _,t in ipairs(PCTABS) do tw=tw+34+G.utf8Cols(G.tr(t))*16 end tw=tw+18*(#PCTABS-1)
    local x=-math.floor(tw/2)
    for i,t in ipairs(PCTABS) do
@@ -6071,7 +6139,7 @@ if not G or G.v~=2 then
   local last,c=nil,root:getFirstChild() while c do last=c c=c:getNextSibling() end
   if last~=o.root then pcall(function() o.root:RemoveFromParent() root:addElement(o.root) end) end
   local parts={} for _,ms in ipairs(l) do parts[#parts+1]=tostring(math.floor(ms)) end
-  local s='PING '..table.concat(parts,' / ')..' MS'
+  local s=G.tr('PING '..table.concat(parts,' / ')..' MS')
   if s~=o.tv then o.tv=s o.text:setText(s) end
   local col=G.pingColor(l[#l]) if col~=o.tc then o.tc=col pcall(o.text.SetRGBFromInt,o.text,col) end
  end
@@ -6085,6 +6153,90 @@ if not G or G.v~=2 then
    for _,fn in ipairs({'SetHandleMouseTree','SetHandleTouchTree','SetHandleMouse','SetHandleTouchInput','SetFocusable'}) do
     if e[fn] then pcall(e[fn],e,false) end
    end
+  end
+  -- Solo iOS practice. Only the server chooses the bot slots. The engine
+  -- projects those actors every frame, even when the camera is zoomed.
+  function G.enemyClose()
+   local layer=G.enemyLayer
+   G.enemyLayer=nil
+   if layer then pcall(function() layer.root:RemoveFromParent() end) end
+  end
+  local function enemyPin(parent,slot)
+   local pin=LUI.UIElement.new()
+   pin.id='WZMEnemy'..slot
+   pin:SetAnchorsAndPosition(0.5,0.5,0.5,0.5,-36*_1080p,36*_1080p,-32*_1080p,32*_1080p)
+   pin:SetupAnchoredElement({attachType=0,entityNum=slot,entityTag='j_head',worldOffsetZ=4,
+     perspectiveScalingEnabled=false,snapToScreenEdges=false,useDistanceBasedFading=false})
+   ovNoInput(pin)
+   local function diamond(radius,color,opacity)
+    local d=rect(pin,-radius,-16-radius,2*radius,2*radius,color,opacity)
+    d:SetZRotation(45)
+    ovNoInput(d)
+   end
+   diamond(11,0x27070F,0.86)
+   diamond(9,0xFF2D45,1)
+   diamond(3,0xFFF4E6,1)
+   local bg=rect(pin,-29,-58,58,26,0x200810,0.78)
+   ovNoInput(bg)
+   local label=text(pin,'',-30,-59,60,28,21,false)
+   ovNoInput(label)
+   parent:addElement(pin)
+   return {element=pin,label=label,bg=bg}
+  end
+  -- Slots arrive nearest first. In a tight group keep each diamond, but
+  -- leave room for the closest readable distance. Rects are in device
+  -- pixels, so measure the width of the pin instead of assuming a scale.
+  local function enemyLabels(layer,list)
+   local used=0
+   for _,pair in ipairs(list) do
+    local pin=layer.pins[pair[1]]
+    local x,y,r=pin.element:getRect()
+    local show=x and r and y and r>x or false
+    if show then
+     local w=r-x
+     for i=1,used do
+      local prior=layer.labels[i]
+      local size=math.max(w,prior.w)
+      if math.abs(x-prior.x)<size*0.92 and math.abs(y-prior.y)<size*0.46 then show=false;break end
+     end
+     if show then
+      pin.x,pin.y,pin.w=x,y,w
+      used=used+1;layer.labels[used]=pin
+     end
+    end
+    if pin.shown~=show then
+     pin.shown=show
+     pin.label:SetAlpha(show and 1 or 0);pin.bg:SetAlpha(show and 0.78 or 0)
+    end
+   end
+   for i=used+1,#layer.labels do layer.labels[i]=nil end
+  end
+  function G.enemyTick(cfg)
+   local list=G.ios and type(cfg)=='table' and cfg.ios_enemies
+   local root=LUI.primaryRoot
+   if type(list)~='table' or #list==0 or not root or G.topName or G.overlay or
+      not CONDITIONS.InGame() then G.enemyClose() return end
+   local layer=G.enemyLayer
+   if not layer or layer.parent~=root then
+    G.enemyClose()
+    local e=LUI.UIElement.new();e.id='WZMPracticeEnemies';e:SetAnchorsAndPosition(0,0,0,0,0,0,0,0)
+    ovNoInput(e)
+    root:addElement(e)
+    layer={parent=root,root=e,pins={},labels={}}
+    G.enemyLayer=layer
+   end
+   for _,pair in ipairs(list) do
+    local id,m=pair[1],pair[2]
+    local pin=layer.pins[id]
+    if not pin then pin=enemyPin(layer.root,id);layer.pins[id]=pin end
+    if m~=pin.m then pin.label:setText(tostring(m)..'m');pin.m=m end
+    pin.live=true
+   end
+   for id,pin in pairs(layer.pins) do
+    if not pin.live then pin.element:RemoveFromParent();layer.pins[id]=nil
+    else pin.live=nil end
+   end
+   enemyLabels(layer,list)
   end
   function G.ovClose() local o=G.ov;G.ov=nil if o and o.root then pcall(function() o.root:RemoveFromParent() end) end end
   function G.ovTick(cfg)
@@ -6171,6 +6323,13 @@ if not G or G.v~=2 then
   local top=topMenu()
   local name=top and top.name
   G.topName=name
+  if G.enemyLayer or (G.ios and type(cfg)=='table' and cfg.ios_enemies) then
+   local ok,err=pcall(G.enemyTick,cfg)
+   if not ok then
+    G.enemyClose()
+    if G.enemyError~=tostring(err) then G.enemyError=tostring(err);G.log[#G.log+1]='log:practice markers '..tostring(err) end
+   end
+  end
   if G.favFix then pcall(G.favFix,name) end
   if G.mfTick then pcall(G.mfTick,name) end
   if name~=G.lastName then G.lastName=name;G.log[#G.log+1]='log:menu='..tostring(name)end
@@ -6217,6 +6376,7 @@ if not G or G.v~=2 then
    if name=='MainMenuMobile' or inGame then pcall(G.unlock,cfg) end
   end
   G.step='watch'
+  if G.ios then pcall(G.syncIosQuality,cfg) end
   pcall(G.watch)
   G.step='menus'
   -- custom perk packages (our perk pickers): the mobile build resets any loadout on a custom package (index 5..9) to a
@@ -6328,7 +6488,8 @@ if not G or G.v~=2 then
   do local lab=rawget(_G,'ProjectWZMLocalCustomization')
    if type(lab)=='table' and not G.mapRestored and type(cfg)=='table' and cfg.last_map~=nil then
     G.mapRestored=true
-    local lm=cfg.last_map local ok=(lm=='mp_mgl_verdansk' or lm=='mp_mgl_escape4')
+    local lm=cfg.last_map if G.ios and lm=='mp_mgl_verdansk' then lm='mp_mgl_crash2' end
+    local ok=(lm=='mp_mgl_verdansk' or lm=='mp_mgl_escape4')
     for _,m in ipairs(rawget(_G,'ProjectWZMMPMaps') or {}) do if m.ref==lm then ok=true end end
     if ok and lm~=lab.selectedMap then lab.selectedMap=lm;G.log[#G.log+1]='log:main menu map: '..lm..' (chosen last time)' end
    end end
