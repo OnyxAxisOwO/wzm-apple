@@ -20,7 +20,8 @@ def ui_sources(to):
     source=section(source,'    /* Keep the loading status readable', '    [self placeMonitor];','')
     source=once(source,'''    _refresh = [CADisplayLink displayLinkWithTarget:self selector:@selector(tick:)];
     [_refresh addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];''',
-                '    _refresh = [NSTimer scheduledTimerWithTimeInterval:0.25 target:self selector:@selector(tick:) userInfo:nil repeats:YES];')
+                '''    _refresh = [NSTimer timerWithTimeInterval:0.25 target:self selector:@selector(tick:) userInfo:nil repeats:YES];
+    [NSRunLoop.mainRunLoop addTimer:_refresh forMode:NSRunLoopCommonModes];''')
     source=section(source,'- (void)tick:(CADisplayLink *)link {','    if (rt_vk_frames_total() < 10) return;', '''- (void)tick:(NSTimer *)timer {
     CFTimeInterval now = CACurrentMediaTime();
     int scene = lpScene;
@@ -162,7 +163,7 @@ def ui_sources(to):
 }
 ''')
     pages=once(pages,'case 5: rt_ios_request_frame_options(sender.on ? 120 : (_lastSlow ?: 60), -1); break;',
-                     'case 5: rt_ios_request_frame_options(sender.on ? 0 : lpTarget,-1); [self refreshDisplayOptions]; break;')
+                     'case 5: rt_ios_request_frame_options(sender.on ? 0 : -2,-1); [self refreshDisplayOptions]; break;')
     perf=(NATIVE/'ios_perf_ui.inc').read_text()
     perf=perf[perf.index('enum { StatFPS'):]
     perf=perf.replace('rt_vk_frame_stats2','lpFrameStats').replace('rt_cpu_percent','lpCPU').replace('rt_mem_numbers','lpMemory')

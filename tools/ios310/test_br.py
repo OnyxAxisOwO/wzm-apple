@@ -154,11 +154,13 @@ class BattleRoyale(unittest.TestCase):
               {type=4,index=12,status=5,totalSize=100,downloadedSize=100},
               {type=4,index=13,status=0,totalSize=100,downloadedSize=0},
             }
+            CDNI={tag='cdni'}
+            DownloadManager={tag='dm'}
             calls={}
             function native(t,k)
              if k=='54a1c71f3a918166' then return function() return packs end end
              return function(...)
-              calls[#calls+1]={k=k,args={...}}
+              calls[#calls+1]={t=t and t.tag or 'nil',k=k,args={...}}
              end
             end
             buttons={}
@@ -169,7 +171,15 @@ class BattleRoyale(unittest.TestCase):
             local o={Wait=function() return {} end}
             local lab={resourcesReady=true,mapOverlay=o}
             showContent(o,nil,lab,function() end)
-            -- Pause must pass 2 args (index, 1) and cover both status=3 and status=2, skipping 0 and 5.
+            -- Pause must disable DownloadManager auto-resume before per-pack 2-arg CDNI pause (skipping 0 and 5).
+            buttons.Pause()
+            assert(#calls==3)
+            assert(calls[1].t=='dm' and calls[1].k=='49c3daa7c502684d' and calls[1].args[1]=='user_pause' and calls[1].args[2]==1)
+            assert(calls[2].t=='cdni' and calls[2].k=='eaa122ad0637573f' and calls[2].args[1]==10 and calls[2].args[2]==1)
+            assert(calls[3].t=='cdni' and calls[3].k=='eaa122ad0637573f' and calls[3].args[1]==11 and calls[3].args[2]==1)
+            -- Pause still works when DownloadManager is absent.
+            DownloadManager=nil
+            calls={}
             buttons.Pause()
             assert(#calls==2)
             assert(calls[1].k=='eaa122ad0637573f' and calls[1].args[1]==10 and calls[1].args[2]==1)

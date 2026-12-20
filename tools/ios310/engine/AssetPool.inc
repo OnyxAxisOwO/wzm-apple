@@ -136,7 +136,7 @@ static uint32_t reservePass(enum LabelSet pass) {
         release(node+2*LPStride);
         saved+=cells-2;
     }
-    uint32_t trueUsed=poolTrueUsedLocked(meta);
+    uint32_t trueUsed=saved ? poolTrueUsedLocked(meta) : 0;
     mtUnlock();
     __atomic_store_n((uintptr_t *)(sync+0x38),0,__ATOMIC_RELEASE);
     if (saved)

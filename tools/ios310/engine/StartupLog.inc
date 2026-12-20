@@ -69,14 +69,15 @@ static void noteFatalSignal(int sig,siginfo_t *info,void *uctx) {
             cbPut(&b," code="); cbHex(&b,(uint64_t)(uint32_t)info->si_code);
             cbPut(&b," far="); cbHex(&b,(uint64_t)(uintptr_t)info->si_addr);
         }
+        uintptr_t btFp=0, btSp=0;
 #if defined(__aarch64__) && defined(__APPLE__)
         if (uctx) {
             ucontext_t *uc=(ucontext_t *)uctx;
             if (uc->uc_mcontext) {
                 uintptr_t pc=(uintptr_t)uc->uc_mcontext->__ss.__pc;
                 uintptr_t lr=(uintptr_t)uc->uc_mcontext->__ss.__lr;
-                uintptr_t fp=(uintptr_t)uc->uc_mcontext->__ss.__fp;
-                uintptr_t sp=(uintptr_t)uc->uc_mcontext->__ss.__sp;
+                btFp=(uintptr_t)uc->uc_mcontext->__ss.__fp;
+                btSp=(uintptr_t)uc->uc_mcontext->__ss.__sp;
                 cbPut(&b," pc="); cbAddr(&b,pc);
                 cbPut(&b," lr="); cbAddr(&b,lr);
                 cbPut(&b," scene="); cbDec(&b,(uint64_t)atomic_load_explicit(&lpCrashScene,memory_order_relaxed));
@@ -90,16 +91,6 @@ static void noteFatalSignal(int sig,siginfo_t *info,void *uctx) {
                     else if (pthread_main_np()) cbPut(&b,"UI");
                     else cbPut(&b,"other");
                 }
-                cbPut(&b,"\nbt:");
-                for (int f=0;f<8 && fp && (fp&7)==0 && fp>=sp && fp-sp<0x400000u;++f) {
-                    uintptr_t *frame=(uintptr_t *)fp;
-                    uintptr_t next=frame[0], ret=frame[1];
-                    if (!ret) break;
-                    cbPut(&b," ");
-                    cbAddr(&b,ret);
-                    if (next<=fp || next-fp>0x40000u) break;
-                    fp=next;
-                }
             }
         }
 #endif
@@ -108,7 +99,25 @@ static void noteFatalSignal(int sig,siginfo_t *info,void *uctx) {
             cbEngineStr(&b,"sysErr: ",game+0x9a9d8ac);
             cbEngineStr(&b,"comErr: ",game+0x52109c8);
         }
+        // Persist registers and engine error buffers before walking the stack, so a
+        // corrupt frame pointer never drops the primary crash summary.
         (void)write(fd,b.buf,b.len);
+        if (btFp && (btFp&7)==0 && btFp>=btSp && btFp-btSp<0x400000u) {
+            CrashBuf bt={.len=0};
+            cbPut(&bt,"bt:");
+            uintptr_t fp=btFp;
+            for (int f=0;f<8 && fp && (fp&7)==0 && fp>=btSp && fp-btSp<0x400000u;++f) {
+                uintptr_t *frame=(uintptr_t *)fp;
+                uintptr_t next=frame[0], ret=frame[1];
+                if (!ret) break;
+                cbPut(&bt," ");
+                cbAddr(&bt,ret);
+                if (next<=fp || next-fp>0x40000u) break;
+                fp=next;
+            }
+            cbPut(&bt,"\n");
+            (void)write(fd,bt.buf,bt.len);
+        }
     }
     // SA_RESETHAND restores the default action before delivery.
     signal(sig,SIG_DFL);

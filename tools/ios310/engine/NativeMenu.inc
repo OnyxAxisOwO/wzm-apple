@@ -47,15 +47,15 @@ static int panelHz(void) {
 }
 static void rt_ios_request_frame_options(int target,int meter) {
     NSUserDefaults *prefs=NSUserDefaults.standardUserDefaults;
-    if (target==0 || target==30 || target==60 || target==90 || target==120) {
+    if (target==-2 || target==0 || target==30 || target==60 || target==90 || target==120) {
         lpPanelRate=panelHz();
         lpUncapped=(target==0);
         if (target>0) {
             lpTarget=MIN(target,lpPanelRate);
             [prefs setInteger:lpTarget forKey:@"lp.target"];
+            if (lpPreset==0) lpPreset0ManualFps=true;
         }
         [prefs setBool:lpUncapped forKey:@"lp.uncapped"];
-        if (lpPreset==0) lpPreset0ManualFps=true;
         ++lpRev;
     }
     if (meter==0 || meter==1) {

@@ -31,7 +31,8 @@ local function showContent(o,menu,lab,show)
   local freshOk,fresh=pcall(readPacks)
   local cur=(freshOk and fresh) or (ok and s)
   if cur then
-   if start then pcall(function()native(CDNI,'76406a9ded35ddad')()end) end
+   if start then pcall(function()native(CDNI,'76406a9ded35ddad')()end)
+   elseif DownloadManager then pcall(function()native(DownloadManager,'49c3daa7c502684d')('user_pause',1)end) end
    for _,k in ipairs(cur.list) do
     if start and (k.status==0 or k.status==3) then pcall(function()native(CDNI,'d405c27a630cef14')(k.index,0)end)
     elseif not start and k.status~=0 and k.status~=5 then pcall(function()native(CDNI,'eaa122ad0637573f')(k.index,1)end) end

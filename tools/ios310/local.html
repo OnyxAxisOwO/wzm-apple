@@ -78,11 +78,11 @@ footer{gap:10px}footer button{white-space:nowrap;padding-inline:1em}#share{backg
   let cellularHandler = null;
   $('share').addEventListener('click', () => { askToShare = true; });
   $('cellular').addEventListener('click', () => { if (cellularHandler) cellularHandler(); });
-  function start() {
+  function start(keepCellular) {
     ++generation;
     cancel();
     const current = generation;
-    let stopped = false, attempts = 0, closing = false, cellularAllowed = false;
+    let stopped = false, attempts = 0, closing = false, cellularAllowed = keepCellular === true;
     let lastProgress = 0, entered = 0, catalogTries = 0, lastRequest = 0;
     let reports = 0, lastReport = 0, pageReply = -1, stateReply = -1, finishedReply = -1;
     const finalizing = state => state === 22 || state === 23;
@@ -99,7 +99,7 @@ footer{gap:10px}footer button{white-space:nowrap;padding-inline:1em}#share{backg
         message('移动数据请求失败', '游戏未能开启移动数据下载。请连接 Wi-Fi 或稍后重试。');
         return;
       }
-      if (stopped) start();
+      if (stopped) start(true);
       else message('已允许移动数据', '正在等待游戏继续下载，请稍候。');
     };
     // LocalPlay reads numeric status only from this bundled page.
@@ -211,7 +211,9 @@ footer{gap:10px}footer button{white-space:nowrap;padding-inline:1em}#share{backg
       if (attempts - lastProgress > 90 && !stillWorking) {
         if (values.CDNIStateEnum === 4 || values.CDNIStateEnum === 31) {
           stop(values.CDNIStateEnum === 4 ? '资源服务未响应' : '请连接 Wi-Fi',
-               '请检查联网权限并更换 Wi-Fi 后重新检查。如仍无法继续，请反馈右下角的状态。');
+               values.CDNIStateEnum === 4
+                 ? '请检查联网权限并更换 Wi-Fi 后重新检查。如仍无法继续，请反馈右下角的状态。'
+                 : '连接 Wi-Fi 后点“重新检查”，或点“使用移动数据”继续下载。如仍无法继续，请反馈右下角的状态。');
           return;
         }
         stop('等待超时', '游戏未确认启动完成。请记录右下角状态后重新检查。');
@@ -263,14 +265,15 @@ footer{gap:10px}footer button{white-space:nowrap;padding-inline:1em}#share{backg
       }
     }
     $('bar').hidden = true;
-    $('cellular').hidden = true;
-    $('cellular').disabled = false;
+    $('cellular').hidden = !cellularAllowed;
+    $('cellular').disabled = cellularAllowed;
     $('check').disabled = true;
     $('status').textContent = '等待引擎响应';
-    message('正在检查资源', '正在向游戏查询安装状态。');
+    message(cellularAllowed ? '已允许移动数据' : '正在检查资源',
+            cellularAllowed ? '正在等待游戏继续下载，请稍候。' : '正在向游戏查询安装状态。');
     poll();
   }
-  $('check').addEventListener('click', start);
+  $('check').addEventListener('click', () => start(false));
   start();
 })();
 </script>

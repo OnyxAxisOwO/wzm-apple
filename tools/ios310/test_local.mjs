@@ -204,14 +204,20 @@ assert.equal(cellOpt.elements.cellular.disabled, true);
 assert.equal(cellOpt.posts.filter(x => x === "CDNI_SetAllowCellularDownload").length, 1);
 cellOpt.elements.cellular.click(); // duplicate click must not double-post
 assert.equal(cellOpt.posts.filter(x => x === "CDNI_SetAllowCellularDownload").length, 1);
-// Clicking cellular button after 90s timeout (stopped=true) posts consent and restarts polling.
+// Clicking cellular button after 90s timeout (stopped=true) posts consent once, keeps button disabled while state 31 persists, and restarts polling.
 const cellTimeout = {...initial, CDNIStateEnum: 31, GetTotalSizeToDownload: 1888000000};
 const cellLate = load(cellTimeout);
 cellLate.advance(95000);
 assert.equal(cellLate.timers.size, 0);
+assert.match(cellLate.elements.detail.textContent, /使用移动数据/);
 cellLate.elements.cellular.click();
 assert.equal(cellLate.posts.filter(x => x === "CDNI_SetAllowCellularDownload").length, 1);
 assert.ok(cellLate.timers.size > 0);
+cellLate.advance(2000); // engine still in state 31 for 2 ticks after opt-in
+assert.equal(cellLate.elements.cellular.disabled, true);
+assert.equal(cellLate.elements.title.textContent, "已允许移动数据");
+cellLate.elements.cellular.click(); // must not double-post
+assert.equal(cellLate.posts.filter(x => x === "CDNI_SetAllowCellularDownload").length, 1);
 Object.assign(cellTimeout, complete, {isPreloginFencePassed: true});
 cellLate.advance(5000);
 assert.equal(cellLate.posts.at(-1), "closeWebView");

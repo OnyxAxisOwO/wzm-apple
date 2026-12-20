@@ -168,6 +168,7 @@ static void updateOnMain(void) {
     static GameUI *last;
     static int stable;
     static bool wasLoaded;
+    static bool launchPoolPrepared;
     static int lastPlayed=-1;
     static char prior[512];
     static bool hookLogged;
@@ -176,7 +177,7 @@ static void updateOnMain(void) {
     if (CFAbsoluteTimeGetCurrent()-firstTime < 10.0) return;
     GameUI *ui=currentUI();
     if (!ui || !checkUI(ui)) {
-        last=NULL; stable=0; wasLoaded=false; prior[0]=0;
+        last=NULL; stable=0; wasLoaded=false; launchPoolPrepared=false; prior[0]=0;
         return;
     }
     ptrdiff_t peekTop=ui->top-ui->base;
@@ -205,10 +206,16 @@ static void updateOnMain(void) {
         // Let the original error sheet or results page take all touches.
         strcpy(result,"binding match=idle");
     }
-    if (!rc && (strstr(result,"match=hosting") || strstr(result,"match=create") ||
-                strstr(result,"match=start") || strstr(result,"match=loading"))) {
-        const char *mapPtr=strstr(result,"map=");
-        prepareMapForLaunch(mapPtr);
+    if (!rc) {
+        bool launching = strstr(result,"match=hosting") || strstr(result,"match=create") ||
+                         strstr(result,"match=start") || strstr(result,"match=loading");
+        if (launching && !launchPoolPrepared) {
+            launchPoolPrepared=true;
+            const char *mapPtr=strstr(result,"map=");
+            prepareMapForLaunch(mapPtr);
+        } else if (!launching && (strstr(result,"match=idle") || strstr(result,"game=1"))) {
+            launchPoolPrepared=false;
+        }
     }
     if (!rc && strstr(result,"game=1") && lpScene==IOS_LOADING_MAP &&
         (*(uint32_t *)(game+0x73db8ac)!=0 || *(uint32_t *)(game+0x739ac00)!=9 || !*(int *)(game+0xbb5afb0)))

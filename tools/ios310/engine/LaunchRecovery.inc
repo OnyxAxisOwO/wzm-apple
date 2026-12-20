@@ -228,7 +228,6 @@ static BOOL showRecovery(id<UIApplicationDelegate> delegate,SEL selector) {
     controller.resumeGame=^{
         id<UIApplicationDelegate> target=owner;
         if (!target) return;
-        restoreRecoveryGuards();
         Method entry=class_getInstanceMethod([target class],selector);
         method_setImplementation(entry,(IMP)enterGame);
         startSession();
@@ -237,6 +236,7 @@ static BOOL showRecovery(id<UIApplicationDelegate> delegate,SEL selector) {
         recoveryWindow.hidden=YES;
         recoveryWindow.rootViewController=nil;
         recoveryWindow=nil;
+        restoreRecoveryGuards();
     };
     [recoveryWindow makeKeyAndVisible];
     showPortVersion(recoveryWindow);
