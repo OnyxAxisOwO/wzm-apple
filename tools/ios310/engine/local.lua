@@ -11,7 +11,7 @@ local WZM_CFG={
 local limits={
  team_side={0,1},menu_bg={0,1},map_detail_dl={0,1},lab_section={1,2},saved_squad={1,4},
  lab_bots_mp={0,11},lab_bots_rebirth={1,64},lab_bots_verdansk={1,31},lab_bots_allies={0,5},lab_bots_opponents={0,6},
- lab_bot_diff_allies={0,5},lab_bot_diff_opponents={0,5},lab_br_difficulty={0,4},lab_br_resurgence={0,1},
+ lab_bot_diff_allies={0,5},lab_bot_diff_opponents={0,5},lab_br_difficulty={0,4},lab_br_resurgence={0,2},
  game_visual_quality={-1,5},game_shadow_quality={-1,2},game_aa={-1,1},
  calling_card={0,2147483647},emblem={0,2147483647},game_fov={60,120},
  rule_time={-1,1800},rule_score={-1,300},rule_wins={-1,10},rule_lives={-1,10},rule_health={-1,1000},
@@ -156,8 +156,13 @@ local function tick()
   input=nil
   state.restored=true
  end
+ if state.forceEnter and name=='WaitPopup' then
+  state.forceEnter=false
+  pcall(LUI.FlowManager.RequestLeaveMenuByName,'WaitPopup')
+ end
  if name~='MainMenuMobile' and (not state.ready or playing()) then
   if playing() then
+   state.forceEnter=false
    -- Match setup replaces the engine's controller profile. Run the same manual
    -- fire setup here, too. Preserve the stock touch HUD and equipment selector.
    local ok=pcall(drive)
@@ -187,6 +192,15 @@ local function tick()
  local lab=rawget(_G,'ProjectWZMLocalCustomization')
  local match=rawget(_G,'ProjectWZMMatchStart')
  if not lab or not lab.autoReady then return tostring(result) end
+ if state.forceEnter then
+  state.forceEnter=false
+  if match and match.phase=='hosting' then
+   match.phase='create'
+  elseif match and match.phase=='loading' and match.started and offline() then
+   pcall(function() MP_COMMON.StartPrivateMatch(0) end)
+   pcall(function() native(Engine,'b81a5136c5503e4')('xpartygo',0) end)
+  end
+ end
  if match and match.button and match.phase=='idle' and name=='MainMenuMobile' and not offline() then ProjectWZMSetLocalMode() end
  if match and type(result)=='string' and result:find('local-create-match-lobby:',1,true)==1 then
   if not offline() then match.cancel();return 'offline profile required' end
@@ -249,7 +263,7 @@ local function tick()
  if match and match.phase~='idle' then pcall(function() n=Lobby.GetCurrentNumLobbyMembers(0) end) end
  return 'ui='..tostring(name)..' scene='..tostring(scene)..' bind='..tostring(state.widget or 'native')..' match='..tostring(match and match.phase)
   ..' map='..tostring(lab.selectedMap)..' mode='..(isBattleRoyale(lab.selectedMap) and
-      (lab.brResurgence==1 and 'resurgence' or 'br') or tostring(lab.mpMode))..' members='..tostring(n)
+      (lab.brResurgence==2 and 'rumble' or lab.brResurgence==1 and 'resurgence' or 'br') or tostring(lab.mpMode))..' members='..tostring(n)
   ..(match and match.localBR and ' br='..match.localBR or '')..(match and match.ruleStatus and ' rules='..match.ruleStatus or '')
   ..' picker='..(lab.mapOverlay and '1' or '0')
   ..' settings='..tostring(state.pageStatus or '-')..' video='..tostring(state.video or '')..' fire='..tostring(state.fireMode or '-')..' '..tostring(lab.persistenceProbe or '')
@@ -258,9 +272,12 @@ local function sync(options,displayName,localMatch)
  state.localHost=localMatch=='1'
  if type(displayName)=="string" and #displayName>0 and #displayName<=128 then state.displayName=displayName end
  if options and options~=state.options then
-  local rev,fps,preset,full,training,speed,returning,reload,counted=options:match('^(%d+),(%d+),(%d+),(%d+),(%d+),(%d+),(%d+),(%d+),?(%d*)$')
+  local rev,fps,preset,full,training,speed,returning,reload,counted,force=options:match('^(%d+),(%d+),(%d+),(%d+),(%d+),(%d+),(%d+),(%d+),?(%d*),?(%d*)$')
   if rev then
    if state.options and state.reload~=tonumber(reload) then state.refresh=true end
+   local fnum=tonumber(force) or 0
+   if state.forceSeq~=nil and fnum>state.forceSeq then state.forceEnter=true end
+   state.forceSeq=fnum
    state.reload=tonumber(reload)
    state.options=options
    state.controls={version=tonumber(rev),fps=tonumber(fps),quality=tonumber(preset),full=tonumber(full),training=tonumber(training),speed=tonumber(speed),returning=tonumber(returning),counted=tonumber(counted) or 0}

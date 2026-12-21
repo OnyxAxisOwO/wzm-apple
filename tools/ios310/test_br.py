@@ -110,7 +110,50 @@ class BattleRoyale(unittest.TestCase):
             lab.brResurgence=1
             updateChoices(lab)
             assert(lab.brDifficulty==4 and lab.brResurgence==1 and WZM_CFG.lab_br_resurgence==1)
+            -- Verdansk Rumble (2) persists across updates and allows 31 bots even with squadSize=3.
+            lab.selectedMap='mp_mgl_verdansk'
+            lab.squadSize=3
+            lab.botsVerdansk=31
+            lab.brResurgence=2
+            updateChoices(lab)
+            assert(lab.brResurgence==2 and WZM_CFG.lab_br_resurgence==2)
+            assert(brModeTitle(lab)=='混战模式' and verdanskMax(lab)==31 and selectedBots(lab)==31)
+            -- Reloading on Verdansk with saved Rumble keeps Rumble (2).
+            local lab2={}
+            initChoices(lab2)
+            updateChoices(lab2)
+            assert(lab2.selectedMap=='mp_mgl_verdansk' and lab2.brResurgence==2 and WZM_CFG.lab_br_resurgence==2)
+            -- Switching from Verdansk Rumble (2) to Rebirth normalizes to Resurgence (1), never leaving 2.
+            lab2.selectedMap='mp_mgl_escape4'
+            updateChoices(lab2)
+            assert(lab2.brResurgence==1 and brModeTitle(lab2)=='复生模式')
+            -- Switching from Verdansk Rumble (2) back to Verdansk Classic (0) persists 0.
+            WZM_CFG.last_map='mp_mgl_verdansk'
+            WZM_CFG.lab_br_resurgence=2
+            local lab3={}
+            initChoices(lab3)
+            lab3.brResurgence=0
+            updateChoices(lab3)
+            assert(lab3.brResurgence==0 and WZM_CFG.lab_br_resurgence==0 and brModeTitle(lab3)=='大逃杀')
         """)
+
+    def test_assembled_lua_unlocks_rumble_and_keeps_all_maps(self):
+        import sys
+        engine_dir = str(Path(__file__).parent)
+        sys.path.insert(0, engine_dir)
+        try:
+            from engine.menu import assemble
+            src = assemble()
+        finally:
+            sys.path.pop(0)
+        self.assertNotIn("ProjectWZMRumbleTest", src)
+        self.assertIn("lab_br_resurgence={0,2}", src)
+        self.assertIn("混战模式", src)
+        self.assertIn("'rumble'", src)
+        for map_ref in ("mp_mgl_slaughterhouse", "mp_mgl_rust", "mp_mgl_hardhat",
+                        "mp_mgl_crash2", "mp_mgl_escape4", "mp_mgl_verdansk"):
+            self.assertIn(map_ref, src)
+        self.vm.execute("assert(loadstring(...))", src)
 
     def test_aircraft_changes_only_on_stale_local_settings(self):
         self.vm.execute("""

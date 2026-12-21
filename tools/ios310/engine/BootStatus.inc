@@ -28,14 +28,15 @@ static void watchBootPage(void) {
         }
         idle=0;
         pending=YES;
-        [page evaluateJavaScript:@"window.wzmInstallStatus && window.wzmInstallStatus()"
+        [page evaluateJavaScript:@"window.wzmInstallStatus && window.wzmInstallStatus().concat(window.wzmForceAck ? window.wzmForceAck() : 0)"
             completionHandler:^(id object,NSError *err) {
                 pending=NO;
-                if (err || !isBootPage(page) ||
-                    ![object isKindOfClass:NSArray.class] || [object count]!=10) return;
+                if (err || !isBootPage(page) || ![object isKindOfClass:NSArray.class]) return;
                 NSArray *v=object;
+                if (v.count!=10 && v.count!=11) return;
                 for (id n in v) if (![n isKindOfClass:NSNumber.class]) return;
                 NSMutableArray *state=[v mutableCopy];
+                if (state.count>10) [state removeObjectAtIndex:10];
                 [state removeObjectAtIndex:6];
                 if (![last isEqual:state]) {
                     report("资源 %d 检查=%d 连接请求=%d 下载=%d/%d MiB 停止=%d 页面=%d 完成=%d 通知=%d",
@@ -43,6 +44,10 @@ static void watchBootPage(void) {
                         [v[3] intValue],[v[4] intValue],[v[5] intValue],
                         [v[7] intValue],[v[8] intValue],[v[9] intValue]);
                     last=state;
+                }
+                if (v.count>10 && [v[10] boolValue]) {
+                    report("启动页触发强制进入 资源=%d 页面=%d 完成=%d",
+                        [v[1] intValue],[v[7] intValue],[v[8] intValue]);
                 }
                 if ([v[6] boolValue] && page.window==window) {
                     UIViewController *vc=window.rootViewController;

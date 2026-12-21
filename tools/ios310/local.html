@@ -18,7 +18,7 @@ p{font-size:.95em;line-height:1.55;margin:.55em 0;color:#e0e5e8}
 progress{display:block;width:100%;height:.45em;accent-color:#c7ef56;margin:.8em 0} [hidden]{display:none!important}
 button{font:inherit;min-height:44px;padding:.65em 1.6em;background:#c7ef56;color:#0d1413;border:none;border-radius:2px;font-weight:750;-webkit-user-select:none;user-select:none;-webkit-touch-callout:none;touch-action:manipulation}
 button:disabled{opacity:.65}button:active{background:#e7ff94}
-footer{gap:10px}footer button{white-space:nowrap;padding-inline:1em}#share{background:#243035;color:#fff}footer span{margin-left:auto;text-align:right;font-size:.82em;font-variant-numeric:tabular-nums;color:#d7dee0}
+footer{gap:10px;flex-wrap:wrap}footer button{white-space:nowrap;padding-inline:1em}#force{background:#243035;color:#c7ef56;border:1px solid rgba(199,239,86,.55)}#force:active{background:#31434a}#share{background:#243035;color:#fff}footer span{margin-left:auto;text-align:right;font-size:.82em;font-variant-numeric:tabular-nums;color:#d7dee0}
 @media(max-height:380px){main{padding-top:max(4vh,20px);padding-bottom:5vh}header img{width:23vh}h1{font-size:6.6vh}}
 </style>
 </head>
@@ -31,7 +31,7 @@ footer{gap:10px}footer button{white-space:nowrap;padding-inline:1em}#share{backg
 <progress hidden id="bar" max="1"></progress>
 <p id="detail">正在向游戏查询安装状态。</p>
 </section>
-<footer><button id="check" type="button">重新检查</button><button id="cellular" type="button" hidden>使用移动数据</button><button id="share" type="button" hidden>分享日志</button><span id="status">等待引擎响应</span></footer>
+<footer><button id="check" type="button">重新检查</button><button id="cellular" type="button" hidden>使用移动数据</button><button id="force" type="button">强制进入</button><button id="share" type="button" hidden>分享日志</button><span id="status">等待引擎响应</span></footer>
 </main>
 <script>
 (() => {
@@ -75,20 +75,68 @@ footer{gap:10px}footer button{white-space:nowrap;padding-inline:1em}#share{backg
     return val;
   }
   let askToShare = false;
+  let askToForce = false;
   let cellularHandler = null;
+  let forceHandler = null;
   $('share').addEventListener('click', () => { askToShare = true; });
   $('cellular').addEventListener('click', () => { if (cellularHandler) cellularHandler(); });
+  $('force').addEventListener('click', () => { if (forceHandler) forceHandler(); });
+  window.wzmForceAck = () => {
+    const forced = askToForce;
+    askToForce = false;
+    return +forced;
+  };
   function start(keepCellular) {
     ++generation;
     cancel();
     const current = generation;
-    let stopped = false, attempts = 0, closing = false, cellularAllowed = keepCellular === true;
+    let stopped = false, attempts = 0, closing = false, forcing = false, cellularAllowed = keepCellular === true;
     let lastProgress = 0, entered = 0, catalogTries = 0, lastRequest = 0;
     let reports = 0, lastReport = 0, pageReply = -1, stateReply = -1, finishedReply = -1;
     const finalizing = state => state === 22 || state === 23;
     const values = Object.create(null);
+    forceHandler = () => {
+      if (generation !== current || forcing) return;
+      forcing = true;
+      closing = true;
+      stopped = true;
+      askToForce = true;
+      cancel();
+      $('force').disabled = true;
+      $('check').disabled = true;
+      const bridge = window.jsBridge;
+      if (!bridge || typeof bridge.post !== 'function') {
+        forcing = false;
+        $('force').disabled = false;
+        stop('无法强制进入', '游戏接口不可用。可稍后重新检查。');
+        return;
+      }
+      message('正在强制进入', '正在尝试跳过启动检查并返回游戏。');
+      if (!ready) {
+        try { bridge.post('sysReady', ''); ready = true; } catch (_) {}
+      }
+      try {
+        bridge.post('passPreloginFence', '');
+        ++reports;
+        lastReport = attempts;
+      } catch (_) {}
+      try {
+        bridge.post('closeWebView', '');
+      } catch (_) {
+        forcing = false;
+        $('force').disabled = false;
+        stop('无法返回游戏', '强制进入请求未成功。');
+        return;
+      }
+      later(() => {
+        if (generation !== current) return;
+        forcing = false;
+        $('force').disabled = false;
+        stop('启动页仍在显示', '游戏尚未切换界面。可重新检查或再次点“强制进入”。');
+      }, 5000);
+    };
     cellularHandler = () => {
-      if (generation !== current || values.CDNIStateEnum !== 31 || cellularAllowed) return;
+      if (generation !== current || forcing || values.CDNIStateEnum !== 31 || cellularAllowed) return;
       cellularAllowed = true;
       $('cellular').disabled = true;
       try {
@@ -267,6 +315,7 @@ footer{gap:10px}footer button{white-space:nowrap;padding-inline:1em}#share{backg
     $('bar').hidden = true;
     $('cellular').hidden = !cellularAllowed;
     $('cellular').disabled = cellularAllowed;
+    $('force').disabled = false;
     $('check').disabled = true;
     $('status').textContent = '等待引擎响应';
     message(cellularAllowed ? '已允许移动数据' : '正在检查资源',

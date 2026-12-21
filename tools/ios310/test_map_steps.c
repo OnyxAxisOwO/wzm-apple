@@ -23,4 +23,14 @@ int main(void) {
     assert(mapStatus(a,"match=idle").step==MapIdle);
     assert(mapStatus(a,"ui=nil game=1").step==MapReady);
     assert(mapStatus(a,"ui=MobileIngameLoadoutSelection").step==MapReady);
+    assert(!mapStepCanForce(MapIdle));
+    assert(mapStepCanForce(MapHost));
+    assert(mapStepCanForce(MapPlayers));
+    assert(mapStepCanForce(MapScene));
+    assert(!mapStepCanForce(MapReady));
+    assert(mapForceShouldReset(MapIdle));
+    assert(!mapForceShouldReset(MapHost));
+    assert(!mapForceShouldReset(MapPlayers));
+    assert(!mapForceShouldReset(MapScene));
+    assert(mapForceShouldReset(MapReady));
 }

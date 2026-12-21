@@ -221,4 +221,61 @@ assert.equal(cellLate.posts.filter(x => x === "CDNI_SetAllowCellularDownload").l
 Object.assign(cellTimeout, complete, {isPreloginFencePassed: true});
 cellLate.advance(5000);
 assert.equal(cellLate.posts.at(-1), "closeWebView");
+// Force-enter button is immediately enabled, posts passPreloginFence + closeWebView, deduplicates while closing, and recovers after 5s.
+const forceStuckState = {...initial, CDNIStateEnum: 22, CDNIStateString: "ExitInstallStage"};
+const forcePage = load(forceStuckState);
+assert.equal(forcePage.elements.force.disabled, false);
+assert.equal(forcePage.window.wzmForceAck(), 0);
+assert.equal(forcePage.window.wzmInstallStatus().length, 10);
+forcePage.elements.force.click();
+assert.equal(forcePage.elements.force.disabled, true);
+assert.equal(forcePage.elements.check.disabled, true);
+assert.equal(forcePage.elements.title.textContent, "正在强制进入");
+assert.equal(forcePage.window.wzmForceAck(), 1);
+assert.equal(forcePage.window.wzmForceAck(), 0);
+assert.equal(forcePage.posts.filter(x => x === "passPreloginFence").length, 1);
+assert.equal(forcePage.posts.filter(x => x === "closeWebView").length, 1);
+forcePage.elements.force.click(); // duplicate click while force-closing must not double-post
+assert.equal(forcePage.posts.filter(x => x === "closeWebView").length, 1);
+forcePage.advance(5000); // still shown after 5s -> re-enables both buttons
+assert.equal(forcePage.elements.title.textContent, "启动页仍在显示");
+assert.equal(forcePage.elements.force.disabled, false);
+assert.equal(forcePage.elements.check.disabled, false);
+forcePage.elements.force.click(); // second explicit attempt works
+assert.equal(forcePage.posts.filter(x => x === "closeWebView").length, 2);
+// Force-enter works during the 3.2s ready countdown (cancels timer, posts closeWebView once).
+const forceReady = load({...complete, isPreloginFencePassed: true});
+assert.equal(forceReady.elements.title.textContent, "启动就绪");
+forceReady.elements.force.click();
+assert.equal(forceReady.posts.filter(x => x === "closeWebView").length, 1);
+forceReady.advance(4000);
+assert.equal(forceReady.posts.filter(x => x === "closeWebView").length, 1);
+// Force-enter works after 90s timeout (stopped=true) and after install failure (state 29).
+const forceFailed = load({CDNIStateEnum: 29, isCDNIFinished: false});
+assert.equal(forceFailed.elements.title.textContent, "资源安装中断");
+forceFailed.elements.force.click();
+assert.equal(forceFailed.posts.includes("passPreloginFence"), true);
+assert.equal(forceFailed.posts.at(-1), "closeWebView");
+// Force-enter handles missing jsBridge and throwing closeWebView cleanly.
+const forceOffline = load({}, {offlineAPI: true});
+forceOffline.elements.force.click();
+assert.equal(forceOffline.elements.title.textContent, "无法强制进入");
+assert.equal(forceOffline.elements.force.disabled, false);
+assert.equal(forceOffline.elements.check.disabled, false);
+const forceThrow = load({CDNIStateEnum: 4}, {throwOnClose: true});
+forceThrow.elements.force.click();
+assert.equal(forceThrow.elements.title.textContent, "无法返回游戏");
+assert.equal(forceThrow.elements.force.disabled, false);
+assert.equal(forceThrow.elements.check.disabled, false);
+forceThrow.elements.check.click();
+assert.equal(forceThrow.elements.force.disabled, false);
+// Clicking cellular while force-closing in state 31 is ignored; after 5s timeout cellular works again.
+const forceCell = load({...initial, CDNIStateEnum: 31, GetTotalSizeToDownload: 1888000000});
+forceCell.advance(1000);
+forceCell.elements.force.click();
+forceCell.elements.cellular.click();
+assert.equal(forceCell.posts.includes("CDNI_SetAllowCellularDownload"), false);
+forceCell.advance(5000);
+forceCell.elements.cellular.click();
+assert.equal(forceCell.posts.filter(x => x === "CDNI_SetAllowCellularDownload").length, 1);
 console.log("Local bridge tests passed");

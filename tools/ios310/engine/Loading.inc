@@ -50,6 +50,9 @@ static void drawLobby(unsigned generation) {
 }
 #include "MapSteps.h"
 #include "MapFailure.h"
+static _Atomic unsigned lpForceEnterSeq;
+static _Atomic bool lpForceEnterBypass;
+static _Atomic bool lpMapForceDismissed;
 static int currentLoadFailure(void) {
     // The verified app build saves its diagnostic before a stalled renderer
     // can display it. Only look when handling an error, and only parse codes.
@@ -65,12 +68,12 @@ static int currentLoadFailure(void) {
 }
 static void presentReport(UIViewController *vc,NSString *source,BOOL last);
 
-// Only the explicit share button takes touches. Crossing a time threshold
+// Only the explicit action buttons take touches. Crossing a time threshold
 // changes the help text, never the progress indicator.
 @interface WZMMapCard : UIView
 @property(nonatomic,strong) UILabel *summary,*detail,*clockLabel;
 @property(nonatomic,strong) NSArray<UIView *> *steps;
-@property(nonatomic,strong) UIButton *share;
+@property(nonatomic,strong) UIButton *share,*force;
 @property(nonatomic,strong) NSTimer *timer;
 @property(nonatomic,copy) NSString *map;
 @property(nonatomic) MapLoad progress;
@@ -80,12 +83,24 @@ static void presentReport(UIViewController *vc,NSString *source,BOOL last);
 @implementation WZMMapCard
 - (UIView *)hitTest:(CGPoint)p withEvent:(UIEvent *)event {
     UIView *hit=[super hitTest:p withEvent:event];
-    return hit==self.share?hit:nil;
+    if (!hit) return nil;
+    if (!self.share.hidden && [hit isDescendantOfView:self.share]) return self.share;
+    if (!self.force.hidden && [hit isDescendantOfView:self.force]) return self.force;
+    return nil;
 }
 - (void)shareLoad {
     if (self!=loadingPill || self.share.hidden) return;
     report("分享载图日志 stage=%d members=%d elapsed=%.0f",self.progress.step,self.progress.joined,CACurrentMediaTime()-self.since);
     presentReport(self.window.rootViewController,briefCurrent,NO);
+}
+- (void)forceEnter {
+    if (self!=loadingPill || self.force.hidden || !mapStepCanForce(self.progress.step)) return;
+    report("强制进入地图 stage=%d members=%d elapsed=%.0f error=%d",
+           self.progress.step,self.progress.joined,CACurrentMediaTime()-self.since,self.failure);
+    atomic_store_explicit(&lpMapForceDismissed,true,memory_order_release);
+    atomic_store_explicit(&lpForceEnterBypass,true,memory_order_release);
+    atomic_fetch_add_explicit(&lpForceEnterSeq,1,memory_order_acq_rel);
+    clearLoading();
 }
 - (void)removeFromSuperview {
     [self.timer invalidate];
@@ -114,6 +129,7 @@ static void presentReport(UIViewController *vc,NSString *source,BOOL last);
                          self.failure==1244?@"缺少场景资源，请分享日志":@"资源异常，请分享日志";
     } else self.detail.text=detail;
     self.share.hidden=!slow;
+    self.force.hidden=!mapStepCanForce(step);
     for (int i=0;i<4;i++)
         self.steps[i].backgroundColor=i<step ? [UIColor colorWithRed:0.78 green:0.94 blue:0.34 alpha:1]
                                            : [UIColor colorWithWhite:1 alpha:0.17];
@@ -141,10 +157,22 @@ static void presentReport(UIViewController *vc,NSString *source,BOOL last);
     for (UIView *bar in self.steps) bar.layer.cornerRadius=1.5;
     self.share=[UIButton buttonWithType:UIButtonTypeSystem];
     [self.share setTitle:@"分享日志" forState:UIControlStateNormal];
+    self.share.accessibilityLabel=@"分享日志";
     self.share.titleLabel.font=[UIFont systemFontOfSize:13 weight:UIFontWeightSemibold];
     self.share.tintColor=self.clockLabel.textColor;
+    self.share.contentHorizontalAlignment=UIControlContentHorizontalAlignmentLeft;
     [self.share addTarget:self action:@selector(shareLoad) forControlEvents:UIControlEventTouchUpInside];
-    for (UIView *v in @[self.summary,self.clockLabel,self.detail,self.share]) [self addSubview:v];
+    self.force=[UIButton buttonWithType:UIButtonTypeSystem];
+    [self.force setTitle:@"强制进入" forState:UIControlStateNormal];
+    self.force.accessibilityLabel=@"强制进入";
+    self.force.titleLabel.font=[UIFont systemFontOfSize:13 weight:UIFontWeightSemibold];
+    self.force.tintColor=self.clockLabel.textColor;
+    self.force.backgroundColor=[UIColor colorWithRed:0.78 green:0.94 blue:0.34 alpha:0.18];
+    self.force.layer.cornerRadius=6;
+    self.force.layer.borderWidth=0.75;
+    self.force.layer.borderColor=[UIColor colorWithRed:0.78 green:0.94 blue:0.34 alpha:0.65].CGColor;
+    [self.force addTarget:self action:@selector(forceEnter) forControlEvents:UIControlEventTouchUpInside];
+    for (UIView *v in @[self.summary,self.clockLabel,self.detail,self.share,self.force]) [self addSubview:v];
     for (UIView *v in self.steps) [self addSubview:v];
     __weak WZMMapCard *weakSelf=self;
     self.timer=[NSTimer scheduledTimerWithTimeInterval:1 repeats:YES block:^(NSTimer *unused){ [weakSelf refresh]; }];
@@ -156,14 +184,23 @@ static void presentReport(UIViewController *vc,NSString *source,BOOL last);
     self.summary.frame=CGRectMake(15,10,w-90,21);
     self.clockLabel.frame=CGRectMake(w-74,10,59,21);
     CGFloat bw=(w-30-3*5)/4;
-    for (int i=0;i<4;i++) self.steps[i].frame=CGRectMake(15+i*(bw+5),39,bw,3);
-    self.detail.frame=CGRectMake(15,48,w-101,21);
-    self.share.frame=CGRectMake(w-83,32,80,44);
+    for (int i=0;i<4;i++) self.steps[i].frame=CGRectMake(15+i*(bw+5),37,bw,3);
+    self.detail.frame=CGRectMake(15,45,w-30,19);
+    self.share.frame=CGRectMake(15,66,84,36);
+    self.force.frame=CGRectMake(w-105,66,90,36);
 }
 @end
 static void displayMapStep(MapLoad load,NSString *name) {
+    if (mapForceShouldReset(load.step)) {
+        atomic_store_explicit(&lpMapForceDismissed,false,memory_order_release);
+        atomic_store_explicit(&lpForceEnterBypass,false,memory_order_release);
+    }
     WZMMapCard *card=[loadingPill isKindOfClass:WZMMapCard.class] ? (WZMMapCard *)loadingPill : nil;
     if (!load.step) {
+        if (card) clearLoading();
+        return;
+    }
+    if (atomic_load_explicit(&lpMapForceDismissed,memory_order_acquire)) {
         if (card) clearLoading();
         return;
     }
@@ -175,11 +212,14 @@ static void displayMapStep(MapLoad load,NSString *name) {
         loadingPill=card;
         card.translatesAutoresizingMaskIntoConstraints=NO;
         [w addSubview:card];
+        NSLayoutConstraint *prefW=[card.widthAnchor constraintEqualToConstant:360];
+        prefW.priority=UILayoutPriorityDefaultHigh;
         [NSLayoutConstraint activateConstraints:@[
             [card.centerXAnchor constraintEqualToAnchor:w.safeAreaLayoutGuide.centerXAnchor],
             [card.bottomAnchor constraintEqualToAnchor:w.safeAreaLayoutGuide.bottomAnchor constant:-28],
-            [card.widthAnchor constraintEqualToConstant:342],
-            [card.heightAnchor constraintEqualToConstant:78]
+            [card.widthAnchor constraintLessThanOrEqualToAnchor:w.safeAreaLayoutGuide.widthAnchor constant:-24],
+            prefW,
+            [card.heightAnchor constraintEqualToConstant:110]
         ]];
     }
     card.progress=load;

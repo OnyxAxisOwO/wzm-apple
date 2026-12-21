@@ -192,6 +192,10 @@ static void handleScene(const char *status) {
     if (before!=scene) {
         practiceScene(before,scene);
         if (scene==IOS_PLAYING) resetLocalStage();
+        if (scene==IOS_PLAYING || scene==IOS_LOBBY) {
+            atomic_store_explicit(&lpForceEnterBypass,false,memory_order_release);
+            atomic_store_explicit(&lpMapForceDismissed,false,memory_order_release);
+        }
         if (before==IOS_PLAYING && scene==IOS_LOBBY) lpFlags=0;
         lpScene=scene;
         atomic_store_explicit(&lpCrashScene,scene,memory_order_relaxed);

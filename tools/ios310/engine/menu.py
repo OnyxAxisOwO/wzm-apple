@@ -58,6 +58,8 @@ end''')
     s = section(s, 'if lab and lab.mapChoiceButton and lab.selectedMap=="mp_mgl_verdansk" and not lab.verdanskDownloadChecked then',
                 'do local unused=(function()\nlocal lab=ProjectWZMLocalCustomization\nif not lab or not lab.mapChoiceButton', '')
     s = once(s,'  if not installed then return false end','  if not installed then settings(menu,selection,"content");return true end')
+    s = once(s, "if state.brResurgence==2 and (state.map~='mp_mgl_verdansk' or rawget(_G,'ProjectWZMRumbleTest')~=true) then state.brResurgence=1 end   -- [rumble] dev only for now",
+             "if state.brResurgence==2 and state.map~='mp_mgl_verdansk' then state.brResurgence=1 end")
     s = section(s, " do local G=rawget(_G,\"ProjectWZMGfx\") local sd=", ' -- Offline port: a run with the base',
                 " state.side=WZM_CFG.team_side;state.hostTeam=state.side==1 and 1 or 2\n")
     s=once(s,'   -- BR retains its verified squad rules and placement.', '   setupRebirth(state)')

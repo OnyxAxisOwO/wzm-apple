@@ -7,6 +7,12 @@
 
 enum MapStep { MapIdle, MapHost, MapPlayers, MapScene, MapReady };
 typedef struct { enum MapStep step; int joined; } MapLoad;
+static inline bool mapStepCanForce(enum MapStep step) {
+    return step>=MapHost && step<=MapScene;
+}
+static inline bool mapForceShouldReset(enum MapStep step) {
+    return step==MapIdle || step==MapReady;
+}
 // During deployment and spectator transitions there can be zero slots.
 // Require the front end and a fresh UI binding before ending a match.
 static inline bool mapReturnedToFront(const char *status,unsigned scene,unsigned map,int slots) {

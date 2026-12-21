@@ -11,6 +11,15 @@ end
 local function verdanskLimit(size)
  return math.floor(32/size)*size-1
 end
+local function verdanskMax(lab)
+ if lab.brResurgence==2 then return 31 end
+ return verdanskLimit(lab.squadSize)
+end
+local function brModeTitle(lab)
+ if lab.brResurgence==2 then return '混战模式' end
+ if lab.brResurgence==1 then return '复生模式' end
+ return '大逃杀'
+end
 local modeTitles={war='团队死斗',dom='占领战',koth='热点争夺',conf='击杀确认',dm='个人竞技',
  sd='经典爆破',gun='枪械之王',infect='感染模式',arena='枪战',ctf='夺旗战',grind='狗牌收集',
  hq='总部战',control='控制战',br='大逃杀'}
@@ -62,7 +71,7 @@ local function renderChoice(lab)
  if not b then return end
  local isBR=isBattleRoyale(lab.selectedMap)
  local n=selectedBots(lab)
- local mode=isBR and (lab.brResurgence==1 and '复生模式' or '大逃杀') or modeTitles[lab.mpMode]
+ local mode=isBR and brModeTitle(lab) or modeTitles[lab.mpMode]
  local key=lab.selectedMap..mode..n
  if key==lab.titleKey then return end
  lab.titleKey=key
@@ -94,17 +103,21 @@ local function initChoices(lab)
 end
 local function updateChoices(lab)
  local large=lab.selectedMap=='mp_mgl_verdansk'
+ local rebirth=lab.selectedMap=='mp_mgl_escape4'
  if large then
-  lab.brResurgence=0
-  lab.botsVerdansk=math.min(lab.botsVerdansk,verdanskLimit(lab.squadSize))
+  if lab.brResurgence~=2 then lab.brResurgence=0 end
+  lab.botsVerdansk=math.min(lab.botsVerdansk,verdanskMax(lab))
+ elseif rebirth then
+  if lab.brResurgence==2 then lab.brResurgence=1 end
  end
+ local savedBR=large and (lab.brResurgence==2 and 2 or (WZM_CFG.lab_br_resurgence==1 and 1 or 0)) or lab.brResurgence
  lab.botsMP=lab.botsAllies+lab.botsOpponents
  lab.botDifficulty=lab.botDifficultyOpponents
  for k,v in pairs({last_map=lab.selectedMap,saved_mode=lab.mpMode,saved_squad=lab.squadSize,
   lab_bots_mp=lab.botsMP,lab_bots_allies=lab.botsAllies,lab_bots_opponents=lab.botsOpponents,
   lab_bot_diff_allies=lab.botDifficultyAllies,lab_bot_diff_opponents=lab.botDifficultyOpponents,
   lab_bots_rebirth=lab.botsRebirth,lab_bots_verdansk=lab.botsVerdansk,
-  lab_br_resurgence=large and (WZM_CFG.lab_br_resurgence or 1) or lab.brResurgence,lab_br_difficulty=lab.brDifficulty}) do setting(k,v) end
+  lab_br_resurgence=savedBR,lab_br_difficulty=lab.brDifficulty}) do setting(k,v) end
  matchRules(lab)
  renderChoice(lab)
 end
@@ -195,17 +208,25 @@ local function settings(menu,lab,page)
    text(o,missing and '查看资源' or active and '已选择' or (isBattleRoyale(id) and '战区' or '多人'),x+424,y+267,144,40,27,active and GOLD or SOFT)
    press(o,'LPMap_'..id,x,y,580,324,function()
     if missing then show('content');return end
-    if large and id~='mp_mgl_verdansk' then lab.brResurgence=WZM_CFG.lab_br_resurgence or 1 end
+    if id=='mp_mgl_escape4' and (large or lab.brResurgence==2) then
+     lab.brResurgence=(WZM_CFG.lab_br_resurgence==0) and 0 or 1
+    end
     lab.selectedMap=id;show('mode')
    end)
   end
  elseif page=='mode' then
   if isBR then
-   option(o,'Classic','大逃杀',-735,-302,large and 1470 or 700,112,lab.brResurgence==0,function()lab.brResurgence=0;show()end)
-   if not large then
+   option(o,'Classic','大逃杀',-735,-302,700,112,lab.brResurgence==0,function()lab.brResurgence=0;show()end)
+   if large then
+    option(o,'Rumble','混战模式',35,-302,700,112,lab.brResurgence==2,function()lab.brResurgence=2;show()end)
+   else
     option(o,'Resurgence','复生模式',35,-302,700,112,lab.brResurgence==1,function()lab.brResurgence=1;show()end)
    end
-   picker('Squad','小队人数',lab.squadSize,-735,-130,1470,function(d)lab.squadSize=change({1,2,3,4},lab.squadSize,d)end)
+   if large and lab.brResurgence==2 then
+    text(o,'两队混战，支持阵亡复活，人数由「人机」页决定。',-735,-118,1470,56,34,SOFT)
+   else
+    picker('Squad','小队人数',lab.squadSize,-735,-130,1470,function(d)lab.squadSize=change({1,2,3,4},lab.squadSize,d)end)
+   end
   else
    for i,m in ipairs(ProjectWZMMPModes)do
     local id=m.ref
@@ -222,7 +243,7 @@ local function settings(menu,lab,page)
   local brDiffs={'新兵','普通','困难','老兵','精英'}
   if isBR then
    if large then
-    row(1,'电脑人数','botsVerdansk',{1,2,4,8,12,16,20,24,28,verdanskLimit(lab.squadSize)})
+    row(1,'电脑人数','botsVerdansk',{1,2,4,8,12,16,20,24,28,verdanskMax(lab)})
    else
     row(1,'电脑人数','botsRebirth',{1,2,4,8,12,16,20,24,28,31,36,40,44,48,52,56,60,64})
    end
@@ -254,7 +275,7 @@ local function settings(menu,lab,page)
   showContent(o,menu,lab,show)
  end
  fill(o,-1500,390,3000,150,0,.44)
- text(o,mapTitles[lab.selectedMap]..'    /    '..(isBR and (lab.brResurgence==1 and '复生模式' or '大逃杀') or modeTitles[lab.mpMode])..
+ text(o,mapTitles[lab.selectedMap]..'    /    '..(isBR and brModeTitle(lab) or modeTitles[lab.mpMode])..
   '    /    '..selectedBots(lab)..' 名电脑',-898,441,1270,52,36,WHITE,true)
  option(o,'LPDone','完成',476,411,422,103,true,close)
  o:registerEventHandler('button_secondary',function()close();return true end)
