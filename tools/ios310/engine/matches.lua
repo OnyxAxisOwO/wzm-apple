@@ -110,7 +110,9 @@ local function updateChoices(lab)
  elseif rebirth then
   if lab.brResurgence==2 then lab.brResurgence=1 end
  end
- local savedBR=large and (lab.brResurgence==2 and 2 or (WZM_CFG.lab_br_resurgence==1 and 1 or 0)) or lab.brResurgence
+ local savedBR=rebirth and lab.brResurgence
+  or (large and (lab.brResurgence==2 and 2 or (WZM_CFG.lab_br_resurgence==1 and 1 or 0)))
+  or (WZM_CFG.lab_br_resurgence~=nil and WZM_CFG.lab_br_resurgence or lab.brResurgence)
  lab.botsMP=lab.botsAllies+lab.botsOpponents
  lab.botDifficulty=lab.botDifficultyOpponents
  for k,v in pairs({last_map=lab.selectedMap,saved_mode=lab.mpMode,saved_squad=lab.squadSize,
@@ -208,8 +210,10 @@ local function settings(menu,lab,page)
    text(o,missing and '查看资源' or active and '已选择' or (isBattleRoyale(id) and '战区' or '多人'),x+424,y+267,144,40,27,active and GOLD or SOFT)
    press(o,'LPMap_'..id,x,y,580,324,function()
     if missing then show('content');return end
-    if id=='mp_mgl_escape4' and (large or lab.brResurgence==2) then
+    if id=='mp_mgl_escape4' and lab.selectedMap~='mp_mgl_escape4' then
      lab.brResurgence=(WZM_CFG.lab_br_resurgence==0) and 0 or 1
+    elseif id=='mp_mgl_verdansk' and lab.selectedMap~='mp_mgl_verdansk' then
+     lab.brResurgence=(WZM_CFG.lab_br_resurgence==2) and 2 or 0
     end
     lab.selectedMap=id;show('mode')
    end)
@@ -258,7 +262,9 @@ local function settings(menu,lab,page)
   end
  elseif page=='rules' then
   if isBR then
-   text(o,'战区采用地图默认规则，请在「模式」中选择小队人数。',-900,-128,1800,66,42)
+   text(o,large and lab.brResurgence==2
+    and '混战模式采用默认 300 分 / 15 分钟规则，人数请在「人机」页调整。'
+    or '战区采用地图默认规则，请在「模式」中选择小队人数。',-900,-128,1800,66,42)
   else
    for i,r in ipairs(rules) do
     local k,values='rule_'..r[1],r[4]

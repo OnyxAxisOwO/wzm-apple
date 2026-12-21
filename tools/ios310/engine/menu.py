@@ -65,8 +65,9 @@ end''')
     s=once(s,'   -- BR retains its verified squad rules and placement.', '   setupRebirth(state)')
     # Recheck the same fields when the iOS lobby has published the recipe.
     options='{{"teamSize",state.squadSize},{"squadSize",state.squadSize},{"lastStand",1},{"lastStandHealth",100},{"lastStandTimer",60},{"allowArmor",true}}'
+    rumble_rules='\n   if state.brResurgence==2 then state.brRules[#state.brRules+1]={"scoreLimit",300};state.brRules[#state.brRules+1]={"timeLimit",900} end'
     s=once(s,'   for _,pair in ipairs('+options+')do',
-           '   state.brRules='+options+'\n   for _,pair in ipairs(state.brRules)do')
+           '   state.brRules='+options+rumble_rules+'\n   for _,pair in ipairs(state.brRules)do')
     s=once(s,'   pcall(set,"commonOption","radarAlwaysOn",1)','')
     s=once(s,'     state.phase="error";state.error="rules-not-applied:"..pair[1]..":"..tostring(result)..":"..tostring(value)',
            '     cancelBRSetup(state,pair[1])')

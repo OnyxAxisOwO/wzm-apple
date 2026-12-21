@@ -127,6 +127,17 @@ class BattleRoyale(unittest.TestCase):
             lab2.selectedMap='mp_mgl_escape4'
             updateChoices(lab2)
             assert(lab2.brResurgence==1 and brModeTitle(lab2)=='复生模式')
+            -- Switching from Verdansk Rumble (2) -> MP map -> back to Verdansk preserves Rumble (2).
+            WZM_CFG.last_map='mp_mgl_verdansk'
+            WZM_CFG.lab_br_resurgence=2
+            local lab4={}
+            initChoices(lab4)
+            lab4.selectedMap='mp_mgl_crash2'
+            updateChoices(lab4)
+            assert(WZM_CFG.lab_br_resurgence==2)
+            lab4.selectedMap='mp_mgl_verdansk'
+            updateChoices(lab4)
+            assert(lab4.brResurgence==2 and brModeTitle(lab4)=='混战模式')
             -- Switching from Verdansk Rumble (2) back to Verdansk Classic (0) persists 0.
             WZM_CFG.last_map='mp_mgl_verdansk'
             WZM_CFG.lab_br_resurgence=2
@@ -150,6 +161,8 @@ class BattleRoyale(unittest.TestCase):
         self.assertIn("lab_br_resurgence={0,2}", src)
         self.assertIn("混战模式", src)
         self.assertIn("'rumble'", src)
+        self.assertIn('{"scoreLimit",300}', src)
+        self.assertIn('{"timeLimit",900}', src)
         for map_ref in ("mp_mgl_slaughterhouse", "mp_mgl_rust", "mp_mgl_hardhat",
                         "mp_mgl_crash2", "mp_mgl_escape4", "mp_mgl_verdansk"):
             self.assertIn(map_ref, src)
