@@ -51,8 +51,12 @@ static void drawLobby(unsigned generation) {
 #include "MapSteps.h"
 #include "MapFailure.h"
 static _Atomic unsigned lpForceEnterSeq;
-static _Atomic bool lpForceEnterBypass;
-static _Atomic bool lpMapForceDismissed;
+static _Atomic unsigned lpMapLoadGen;
+static _Atomic unsigned lpForceEnterGen;
+static bool lpForceActive(void) {
+    return mapForceIsActive(atomic_load_explicit(&lpMapLoadGen,memory_order_acquire),
+                            atomic_load_explicit(&lpForceEnterGen,memory_order_acquire));
+}
 static int currentLoadFailure(void) {
     // The verified app build saves its diagnostic before a stalled renderer
     // can display it. Only look when handling an error, and only parse codes.
@@ -77,6 +81,7 @@ static void presentReport(UIViewController *vc,NSString *source,BOOL last);
 @property(nonatomic,strong) NSTimer *timer;
 @property(nonatomic,copy) NSString *map;
 @property(nonatomic) MapLoad progress;
+@property(nonatomic) unsigned loadGen;
 @property(nonatomic) int failure;
 @property(nonatomic) CFTimeInterval since;
 @end
@@ -97,8 +102,7 @@ static void presentReport(UIViewController *vc,NSString *source,BOOL last);
     if (self!=loadingPill || self.force.hidden || !mapStepCanForce(self.progress.step)) return;
     report("强制进入地图 stage=%d members=%d elapsed=%.0f error=%d",
            self.progress.step,self.progress.joined,CACurrentMediaTime()-self.since,self.failure);
-    atomic_store_explicit(&lpMapForceDismissed,true,memory_order_release);
-    atomic_store_explicit(&lpForceEnterBypass,true,memory_order_release);
+    atomic_store_explicit(&lpForceEnterGen,self.loadGen,memory_order_release);
     atomic_fetch_add_explicit(&lpForceEnterSeq,1,memory_order_acq_rel);
     clearLoading();
 }
@@ -190,17 +194,13 @@ static void presentReport(UIViewController *vc,NSString *source,BOOL last);
     self.force.frame=CGRectMake(w-105,66,90,36);
 }
 @end
-static void displayMapStep(MapLoad load,NSString *name) {
-    if (mapForceShouldReset(load.step)) {
-        atomic_store_explicit(&lpMapForceDismissed,false,memory_order_release);
-        atomic_store_explicit(&lpForceEnterBypass,false,memory_order_release);
-    }
+static void displayMapStep(MapLoad load,NSString *name,unsigned gen) {
     WZMMapCard *card=[loadingPill isKindOfClass:WZMMapCard.class] ? (WZMMapCard *)loadingPill : nil;
     if (!load.step) {
         if (card) clearLoading();
         return;
     }
-    if (atomic_load_explicit(&lpMapForceDismissed,memory_order_acquire)) {
+    if (mapForceIsActive(gen,atomic_load_explicit(&lpForceEnterGen,memory_order_acquire))) {
         if (card) clearLoading();
         return;
     }
@@ -222,6 +222,7 @@ static void displayMapStep(MapLoad load,NSString *name) {
             [card.heightAnchor constraintEqualToConstant:110]
         ]];
     }
+    card.loadGen=gen;
     card.progress=load;
     [card refresh];
     if (load.step==MapReady) {
@@ -255,6 +256,8 @@ static void updateLoading(const char *status) {
     MapLoad load=mapStatus(previous,status);
     if (load.step==previous.step && load.joined==previous.joined) return;
     if (load.step && (!previous.step || previous.step==MapReady)) {
+        unsigned nextGen=atomic_fetch_add_explicit(&lpMapLoadGen,1,memory_order_acq_rel)+1;
+        if (!nextGen) nextGen=atomic_fetch_add_explicit(&lpMapLoadGen,1,memory_order_acq_rel)+1;
         name=strstr(status,"mp_mgl_rust")?@"炼油厂":
             strstr(status,"mp_mgl_hardhat")?@"建筑工地":
             strstr(status,"mp_mgl_crash2")?@"坠机之地":
@@ -262,8 +265,11 @@ static void updateLoading(const char *status) {
             strstr(status,"mp_mgl_escape4")?@"重生岛":
             strstr(status,"mp_mgl_verdansk")?@"佛丹斯科":@"地图";
     }
+    if (mapForceShouldReset(load.step))
+        atomic_store_explicit(&lpForceEnterGen,0,memory_order_release);
+    unsigned gen=atomic_load_explicit(&lpMapLoadGen,memory_order_acquire);
     previous=load;
     NSString *map=name;
     report("map stage=%d/4 members=%d",load.step,load.joined);
-    dispatch_async(dispatch_get_main_queue(),^{ displayMapStep(load,map); });
+    dispatch_async(dispatch_get_main_queue(),^{ displayMapStep(load,map,gen); });
 }

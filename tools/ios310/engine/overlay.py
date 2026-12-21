@@ -33,7 +33,7 @@ def ui_sources(to):
 ''')
     source=section(source,'    if (rt_vk_frames_total() < 10) return;','    _button.hidden = NO;', '')
     source=source.replace('link.timestamp','now')
-    source=once(source,'    _button.hidden = NO;', '''    _button.hidden = scene==IOS_LOADING_MAP && !atomic_load_explicit(&lpForceEnterBypass,memory_order_acquire);
+    source=once(source,'    _button.hidden = NO;', '''    _button.hidden = scene==IOS_LOADING_MAP && !lpForceActive();
     if (_button.hidden) _panel.hidden=YES;
     if (!_panel.hidden && _panel.superview!=_host) _panel.hidden=YES;''')
     source=once(source,'    _flight.on = (state & PRACTICE_NOCLIP) != 0;', '''    _flight.on = (state & PRACTICE_NOCLIP) != 0;

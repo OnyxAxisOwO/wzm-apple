@@ -158,7 +158,7 @@ local function tick()
  end
  if state.forceEnter and name=='WaitPopup' then
   state.forceEnter=false
-  pcall(LUI.FlowManager.RequestLeaveMenuByName,'WaitPopup')
+  pcall(LUI.FlowManager.RequestLeaveMenuByName,'WaitPopup',true)
  end
  if name~='MainMenuMobile' and (not state.ready or playing()) then
   if playing() then

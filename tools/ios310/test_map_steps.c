@@ -33,4 +33,8 @@ int main(void) {
     assert(!mapForceShouldReset(MapPlayers));
     assert(!mapForceShouldReset(MapScene));
     assert(mapForceShouldReset(MapReady));
+    assert(!mapForceIsActive(0,0));
+    assert(!mapForceIsActive(1,0));
+    assert(mapForceIsActive(1,1));
+    assert(!mapForceIsActive(2,1));
 }

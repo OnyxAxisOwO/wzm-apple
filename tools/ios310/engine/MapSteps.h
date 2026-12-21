@@ -13,6 +13,9 @@ static inline bool mapStepCanForce(enum MapStep step) {
 static inline bool mapForceShouldReset(enum MapStep step) {
     return step==MapIdle || step==MapReady;
 }
+static inline bool mapForceIsActive(unsigned currentGen,unsigned forcedGen) {
+    return currentGen!=0 && forcedGen==currentGen;
+}
 // During deployment and spectator transitions there can be zero slots.
 // Require the front end and a fresh UI binding before ending a match.
 static inline bool mapReturnedToFront(const char *status,unsigned scene,unsigned map,int slots) {

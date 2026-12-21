@@ -105,7 +105,7 @@ static bool isFunction(GameUI *ui) {
 static int menuCall(GameUI *ui,char *result,size_t capacity,NSData **profile) {
     *result=0;
     if (!checkUI(ui) || ui->limit-ui->top<12) return -1;
-    if (lpScene==IOS_LOADING_MAP && !atomic_load_explicit(&lpForceEnterBypass,memory_order_acquire) &&
+    if (lpScene==IOS_LOADING_MAP && !lpForceActive() &&
         *(uint32_t *)(game+0x73db8ac)==0 &&
         *(uint32_t *)(game+0x739ac00)!=9 && battleRoyale) {
         strcpy(result,"wait");
@@ -220,7 +220,7 @@ static void updateOnMain(void) {
         }
     }
     if (!rc && strstr(result,"game=1") && lpScene==IOS_LOADING_MAP &&
-        !atomic_load_explicit(&lpForceEnterBypass,memory_order_acquire) &&
+        !lpForceActive() &&
         (*(uint32_t *)(game+0x73db8ac)!=0 || *(uint32_t *)(game+0x739ac00)!=9 || !*(int *)(game+0xbb5afb0)))
         strcpy(result,"wait");
     if (!rc) {
